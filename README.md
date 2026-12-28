@@ -10,8 +10,37 @@ See [PLAN.md](PLAN.md) for the full roadmap and design decisions.
 ## Current status
 
 Phase 0 (scaffold), the `!lag` ping game, and the `!average` command are implemented.
-The remaining features (rules gate, birthdays, leveling, social) are specced in PLAN.md
-but not built yet.
+Phase 2 (rules gate) is in progress. The remaining features (birthdays, leveling, social)
+are specced in PLAN.md but not built yet.
+
+## Bot permissions (OAuth2 invite)
+
+The bot needs these guild permissions (combined integer: `2251800082205760`):
+
+| Permission | Why |
+|---|---|
+| `MANAGE_ROLES` | Create the Member role, assign/revoke it, set channel overwrites |
+| `VIEW_CHANNEL` | Stay visible after the gate denies `@everyone`; required to grant it to Member |
+| `SEND_MESSAGES` | Replies, rolls, welcome/birthday/level-up posts |
+| `READ_MESSAGE_HISTORY` | Fetch the rules message, read channel context |
+| `EMBED_LINKS` | Embeds for welcome/level-up/birthday posts |
+| `ADD_REACTIONS` | Drop the ✅ prompt on the rules message |
+| `PIN_MESSAGES` | Pin the rules message |
+
+Invite URL (replace `YOUR_CLIENT_ID` and the domain if self-hosted):
+
+```
+https://fluxer.app/oauth2/authorize?client_id=YOUR_CLIENT_ID&scope=bot&permissions=2251800082205760
+```
+
+Notes:
+
+- Intents (`MESSAGE_CONTENT`, `GUILD_MEMBERS`) are enabled in the developer portal, not
+  in the invite link — see Setup step 2 below.
+- Fluxer gives the bot a role at position 1 on join, and roles it creates land at position 1
+  too. If role assignment fails with a hierarchy error, drag the bot's role above **Member**
+  in the community's role settings.
+- No `ADMINISTRATOR` / `MANAGE_CHANNELS`: the overwrite endpoint only needs `MANAGE_ROLES`.
 
 ## Requirements
 
@@ -30,6 +59,35 @@ but not built yet.
    cp .env.example .env
    # edit .env and set BOT_TOKEN (and PREFIX / GUILD_TIMEZONE if you like)
    ```
+
+### Custom (self-hosted) instance
+
+By default the bot talks to the hosted instance (`https://api.fluxer.app/v1`).
+To point it at a self-hosted instance, set `FLUXER_API_URL` in `.env` to that
+instance's public API base URL **including the `/v1` version path**:
+
+```sh
+FLUXER_API_URL=https://api.myinstance.com/v1
+```
+
+The exact URL is published by every instance at
+`https://<your-instance>/.well-known/fluxer` under `endpoints.api_public`
+(no auth needed). The gateway address is discovered from this base, so this
+one setting switches both REST and WebSocket traffic — nothing else needs to
+change. Leave it empty to stay on the hosted instance. Note that bot tokens
+are not interchangeable between instances.
+
+Optional gateway/presence overrides:
+
+```sh
+# Skip gateway discovery and connect here instead (e.g. if discovery
+# returns an address the bot cannot reach).
+GATEWAY_URL=wss://chat.lags.gg/gateway
+
+# Presence (0/1). fluxer.py never sends presence automatically, so presence
+# is always effectively off; the flag is accepted for parity.
+GATEWAY_PRESENCE_ENABLED=0
+```
 4. **Install dependencies:**
    ```sh
    python -m venv .venv

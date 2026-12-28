@@ -13,10 +13,67 @@ from dotenv import load_dotenv
 # Load .env from the working directory if present (no-op otherwise).
 load_dotenv()
 
+def _normalize_api_url(raw: str) -> str | None:
+    """Normalize the FLUXER_API_URL setting.
+
+    Returns None when unset/empty, which makes fluxer.py fall back to its
+    default hosted instance (https://api.fluxer.app/v1). Otherwise ensures a
+    scheme is present and strips any trailing slash.
+    """
+    value = raw.strip().rstrip("/")
+    if not value:
+        return None
+    if not value.startswith(("http://", "https://")):
+        value = f"https://{value}"
+    return value
+
+
+def _normalize_gateway_url(raw: str) -> str | None:
+    """Normalize the GATEWAY_URL setting.
+
+    Returns None when unset/empty, which makes fluxer.py discover the gateway
+    URL from the instance via GET /gateway/bot. Otherwise ensures a ws/wss
+    scheme is present and strips any trailing slash.
+    """
+    value = raw.strip().rstrip("/")
+    if not value:
+        return None
+    if not value.startswith(("ws://", "wss://", "http://", "https://")):
+        value = f"wss://{value}"
+    return value
+
+
+def _parse_bool(raw: str, default: bool) -> bool:
+    """Parse a 0/1/true/false/yes/no/on/off env value, falling back to default."""
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 BOT_TOKEN: str = os.getenv("BOT_TOKEN", "")
 PREFIX: str = os.getenv("PREFIX", "!")
 DATABASE_PATH: str = os.getenv("DATABASE_PATH", "data/lag.db")
 GUILD_TIMEZONE: str = os.getenv("GUILD_TIMEZONE", "UTC")
+
+# Base URL of the Fluxer instance API the bot should use, including the
+# version path (e.g. https://chat.lags.gg/api/v1). Leave empty for the
+# hosted instance. The gateway URL is discovered from this base by default.
+FLUXER_API_URL: str | None = _normalize_api_url(os.getenv("FLUXER_API_URL", ""))
+
+# Gateway WebSocket URL (e.g. wss://chat.lags.gg/gateway). Leave empty to
+# discover it from the instance via GET /gateway/bot. Set this manually only
+# if discovery returns an address the bot cannot reach.
+GATEWAY_URL: str | None = _normalize_gateway_url(os.getenv("GATEWAY_URL", ""))
+
+# Presence (0/1). Note: fluxer.py never sends presence automatically (its
+# IDENTIFY payload carries no presence field), so presence is always
+# effectively off; the flag is accepted for parity with other Fluxer bots.
+GATEWAY_PRESENCE_ENABLED: bool = _parse_bool(
+    os.getenv("GATEWAY_PRESENCE_ENABLED", ""), default=False
+)
 
 _level_name = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 LOG_LEVEL: int = getattr(logging, _level_name, logging.INFO)

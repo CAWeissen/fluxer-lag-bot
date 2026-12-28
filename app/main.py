@@ -23,7 +23,11 @@ _INTENTS = (
     | fluxer.Intents.GUILD_MEMBERS
 )
 
-bot = fluxer.Bot(command_prefix=config.PREFIX, intents=_INTENTS)
+bot = fluxer.Bot(
+    command_prefix=config.PREFIX,
+    intents=_INTENTS,
+    api_url=config.FLUXER_API_URL,  # None -> hosted fluxer.app (library default)
+)
 
 
 @bot.event
@@ -44,9 +48,38 @@ async def load_extensions() -> None:
             logger.info("Loaded extension %s", extension)
 
 
+def _apply_gateway_override() -> None:
+    """Use GATEWAY_URL instead of the instance-discovered gateway URL.
+
+    fluxer.py normally discovers the WebSocket URL via GET /gateway/bot on
+    the API base. When GATEWAY_URL is set, stub that discovery response --
+    the Gateway only reads the "url" field from it -- so no REST call (and
+    no discovery dependency) is involved in connecting.
+    """
+    url = config.GATEWAY_URL
+    if not url:
+        return
+
+    async def get_gateway_bot(self: fluxer.HTTPClient) -> dict:
+        return {"url": url}
+
+    fluxer.HTTPClient.get_gateway_bot = get_gateway_bot  # type: ignore[method-assign]
+
+
 async def main() -> None:
     config.require_token()
     logging.basicConfig(level=config.LOG_LEVEL)
+    if config.FLUXER_API_URL:
+        logger.info("Using custom Fluxer instance API: %s", config.FLUXER_API_URL)
+    if config.GATEWAY_URL:
+        logger.info("Using manual gateway URL: %s", config.GATEWAY_URL)
+        _apply_gateway_override()
+    if config.GATEWAY_PRESENCE_ENABLED:
+        logger.warning(
+            "GATEWAY_PRESENCE_ENABLED is on, but fluxer.py never sends presence "
+            "automatically (IDENTIFY carries no presence field), so it has no "
+            "effect."
+        )
     db.init_db()
     # Scheduler wiring (birthdays/anniversaries) lands in a later phase.
     await load_extensions()
