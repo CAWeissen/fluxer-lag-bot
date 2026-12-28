@@ -1,0 +1,1 @@
+"""LAG bot application package."""

@@ -1,0 +1,7 @@
+services:
+  bot:
+    build: .
+    env_file: .env
+    volumes:
+      - ./data:/app/data # persist the SQLite DB across container rebuilds
+    restart: unless-stopped
