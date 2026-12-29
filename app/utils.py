@@ -1,21 +1,33 @@
 """Small shared helpers used across cogs."""
 from __future__ import annotations
 
+import calendar
+import math
 import random
+import re
+from datetime import date, datetime, timezone
 
 # LAG ping tiers: (upper bound in ms, label, emoji), evaluated low -> high.
 PING_TIERS: list[tuple[float, str, str]] = [
+    (20, "You live at the data center", "🟢"),
     (40, "Fiber-optic god", "🟢"),
-    (90, "Butter smooth", "🟢"),
-    (180, "Totally playable", "🟡"),
-    (350, "That's a lag spike, not your internet", "🟠"),
-    (float("inf"), "You ARE the LAG", "🔴"),
+    (60, "Buttery smooth", "🟢"),
+    (90, "Totally playable", "🟢"),
+    (120, "Could be better, could be worse", "🟡"),
+    (150, "You're gonna miss some shots", "🟡"),
+    (180, "It's rough out here", "🟡"),
+    (210, "Just a little packet loss no big deal", "🟡"),
+    (270, "I think you picked the wrong server region", "🟠"),
+    (330, "Pretty big lag spikes, surely they will go away soon", "🟠"),
+    (400, "Down here, lag is a way of life", "🟠"),
+    (450, "It's practically unplayable", "🔴"),
+    (float("inf"), "You are one with the LAG", "🔴"),
 ]
 
 
 def roll_ping() -> tuple[int, str, str]:
     """Return a randomized (ping_ms, label, emoji) with LAG-flavored flavor text."""
-    ms = random.randint(5, 500)
+    ms = random.randint(0, 500)
     for threshold, label, emoji in PING_TIERS:
         if ms < threshold:
             return ms, label, emoji
@@ -26,18 +38,32 @@ def roll_ping() -> tuple[int, str, str]:
 # Cheeky verdicts for !average — (headline, quip), randomly picked.
 # LAG = League of Average Gamers, so everyone is some flavor of average.
 AVERAGE_VERDICTS: list[tuple[str, str]] = [
-    ("Below average", "Hey, in the League of Average Gamers that still puts you above the tutorial NPCs."),
+    ("Below average", "Wow, they'll let just about anyone in here these days huh?"),
     ("Mildly below average", "But your potential is above average. Probably. We're keeping an eye on you."),
-    ("Perfectly average", "The bell curve saw you and felt relieved — someone finally gets it right."),
-    ("Aggressively average", "You're the control group this entire server measures itself against. Thank you for your service."),
-    ("Comfortably average", "Not the best, not the worst — you're the cozy middle where champions go to relax."),
+    ("Perfectly average", "The bell curve saw you and felt relieved — someone finally gets it"),
+    ("Gold star average", "You're the control group this entire server measures itself against. Thank you for your service. :salute-jackblack:"),
+    ("Comfortably average", "Not the best, not the worst — you're the cozy middle"),
     ("Above average", "The bar was on the floor and you still cleared it. Honestly? Inspired."),
-    ("Suspiciously above average", "We see you. In a league of average gamers, that's practically misconduct."),
+    ("Suspiciously above average", "In a League of Average Gamers, that might be a crime. Lawyer up."),
     ("Exceptionally average", "You've advanced past average into territory we don't have a word for yet. Congrats, I guess."),
-    ("Mathematically average", "The algorithm rounded you to the mean and called it a work of art."),
-    ("Peak average", "Scientists study you. Mostly they sigh, take notes, and rename the curve after you."),
-    ("Average, with a chance of greatness", "Forecast says scattered moments of brilliance, mostly around 3 AM."),
-    ("So average it loops back around", "You're practically extraordinary at being completely, utterly standard."),
+    ("Mathematically average", "The algorithm rounded you to the mean and called it a work of art"),
+    ("Peak average", "Scientists study you. Mostly they sigh, take notes, and rename the curve after you"),
+    ("Average, with a chance of greatness", "Forecast says scattered moments of brilliance, mostly around 3 AM"),
+    ("Impressively average", "You're practically extraordinary at being completely, utterly standard"),
+    ("Möbius average", "So average it loops back around"),
+    ("Regular average", "Middle of the road at pretty much everything."),
+    ("Normal average", "It sounds __mean__ because it is...get it"),
+    ("Confidently average", "Nobody can bring you down...or up"),
+    ("Fabulously average", "Work it girl"),
+    ("Jimmy Eat World average", "__It just takes some time, little girl, you're in the middle of the ride.__"),
+    ("Honorable mention average", "Pretty damn good, just not good enough to medal"),
+    ("Promisingly average", "You've got potential. Signed, your third grade teacher."),
+    ("Unremarkably average", "There's nothing wrong with you, as far as we can tell"),
+    ("Magic 8 Ball average", "Outlook not so good."),
+    ("Baseline average", "The foundation we all build upon"),
+    ("Average Joe", "Workin' hard and hardly workin'"),
+    ("Participation trophy average", "You were there! You did a thing! That deserves something"),
+    ("Famously average", "Your feats are well known, for better or for worse"),
 ]
 
 
@@ -55,3 +81,141 @@ def parse_args(content: str) -> list[str]:
     """
     parts = content.strip().split()
     return parts[1:]
+
+
+# ---------------------------------------------------------------------------
+# Birthday helpers (pure — no DB/network, so they are easy to test)
+# ---------------------------------------------------------------------------
+
+_BIRTHDAY_DATE_RE = re.compile(r"^(\d{1,2})[-/.](\d{1,2})$")
+
+
+def parse_birthday_date(text: str, *, today: date | None = None) -> tuple[int, int, int | None]:
+    """Parse a birthday argument like ``03-14`` or ``03-14 1992``.
+
+    Accepts ``-``, ``/`` or ``.`` as the month/day separator and 1- or
+    2-digit month/day. The year is optional and must be a plausible 4-digit
+    birth year (1900..current year). Raises ValueError with a friendly
+    message on anything else.
+    """
+    today = today or date.today()
+    parts = text.strip().split()
+    if not parts:
+        raise ValueError("Please give a date, like `03-14` (month-day).")
+    if len(parts) > 2:
+        raise ValueError("Too many arguments — use `MM-DD` or `MM-DD YYYY`.")
+
+    match = _BIRTHDAY_DATE_RE.match(parts[0])
+    if not match:
+        raise ValueError(f"`{parts[0]}` is not a date — use `MM-DD` (e.g. `03-14`).")
+    month, day = int(match.group(1)), int(match.group(2))
+
+    year: int | None = None
+    if len(parts) == 2:
+        if not re.fullmatch(r"\d{4}", parts[1]):
+            raise ValueError(f"`{parts[1]}` is not a 4-digit year.")
+        year = int(parts[1])
+        if not 1900 <= year <= today.year:
+            raise ValueError(f"Year {year} is out of range (1900–{today.year}).")
+
+    if not 1 <= month <= 12:
+        raise ValueError(f"Month {month} is out of range (1-12).")
+    # Without a year, validate against a leap year so Feb 29 is still allowed
+    # (it is their birthday); with one, validate against that real year.
+    ref_year = 2000 if year is None else year
+    max_day = calendar.monthrange(ref_year, month)[1]
+    if not 1 <= day <= max_day:
+        raise ValueError(f"`{month:02d}-{day:02d}` is not a real calendar day.")
+
+    return month, day, year
+
+
+def birthday_matches_today(month: int, day: int, today: date) -> bool:
+    """True if the given month/day falls on `today`.
+
+    Feb 29 birthdays are celebrated on Feb 28 in non-leap years (and only
+    on Feb 29 itself in leap years).
+    """
+    if (month, day) == (today.month, today.day):
+        return True
+    if (month, day) == (2, 29) and (today.month, today.day) == (2, 28):
+        return not calendar.isleap(today.year)
+    return False
+
+
+def format_month_day(month: int, day: int) -> str:
+    """Render a month/day as e.g. ``March 14``."""
+    return f"{calendar.month_name[month]} {day}"
+
+
+def age_as_of(year: int | None, month: int, day: int, on: date) -> int | None:
+    """Age someone turns on their birthday occurring on/before `on`.
+
+    Returns None when the year is unknown (privacy option). If `on` is the
+    birthday itself this is the age they turn that day; if `on` is earlier
+    in the year than the birthday, it is the age they last turned.
+    """
+    if year is None:
+        return None
+    age = on.year - year
+    if (on.month, on.day) < (month, day):
+        age -= 1
+    return age
+
+
+# ---------------------------------------------------------------------------
+# Leveling helpers (pure — no DB/network, so they are easy to test)
+# ---------------------------------------------------------------------------
+
+# XP per message when the cooldown has elapsed (discord.py-style random roll).
+XP_GAIN_MIN = 15
+XP_GAIN_MAX = 25
+
+# XP needed to *reach* level N is 100 * N^2 (level 1 = 100, 2 = 400, 3 = 900...).
+# Equivalently, level = floor(sqrt(xp / 100)).
+
+
+def roll_xp_gain(rng: random.Random | None = None) -> int:
+    """Random XP awarded for one message that passes the cooldown."""
+    r = rng or random
+    return r.randint(XP_GAIN_MIN, XP_GAIN_MAX)
+
+
+def xp_for_level(level: int) -> int:
+    """Total XP required to reach `level` (0 -> 0, 1 -> 100, 2 -> 400, ...)."""
+    return 100 * level * level
+
+
+def level_for_xp(xp: int) -> int:
+    """Level reached at `xp` total XP: floor(sqrt(xp / 100)), computed exactly."""
+    if xp < 0:
+        raise ValueError("xp must be >= 0")
+    return math.isqrt(xp // 100)
+
+
+def xp_progress(xp: int) -> tuple[int, int, int]:
+    """Split `xp` into (level, xp_into_current_level, xp_needed_for_next_level).
+
+    `xp_into_current_level` counts from the level's threshold; the third value
+    is the total XP required for the *next* level (useful for progress bars).
+    """
+    level = level_for_xp(xp)
+    base = xp_for_level(level)
+    return level, xp - base, xp_for_level(level + 1)
+
+
+def cooldown_elapsed(last_xp_gain_at: str | None, now: datetime, cooldown_seconds: int) -> bool:
+    """True if XP may be awarded again, based on the last-gain timestamp.
+
+    `last_xp_gain_at` is an ISO-8601 UTC string (or None for "never"). A
+    missing/unparseable timestamp counts as elapsed (award XP).
+    """
+    if not last_xp_gain_at:
+        return True
+    try:
+        last = datetime.fromisoformat(last_xp_gain_at)
+    except ValueError:
+        return True
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return (now - last).total_seconds() >= cooldown_seconds

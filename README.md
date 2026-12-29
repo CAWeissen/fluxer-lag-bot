@@ -9,9 +9,43 @@ See [PLAN.md](PLAN.md) for the full roadmap and design decisions.
 
 ## Current status
 
-Phase 0 (scaffold), the `!lag` ping game, and the `!average` command are implemented.
-Phase 2 (rules gate) is in progress. The remaining features (birthdays, leveling, social)
-are specced in PLAN.md but not built yet.
+Phase 0 (scaffold), the `!lag` ping game, the `!average` command, Phase 3
+(birthdays), and Phase 4 (leveling) are implemented. Remaining: the rules gate
+(Phase 2) and social features — welcome/anniversaries (Phase 5), streaks/
+badges (Phase 6). All are specced in PLAN.md.
+
+## Birthdays
+
+Members store their birthday and the bot announces it once a year:
+
+| Command | Who | What |
+|---|---|---|
+| `!birthday set <MM-DD> [YYYY]` | anyone | Save your birthday (year optional — month/day only is fine) |
+| `!birthday view [@user]` | anyone | Show your birthday or someone else's |
+| `!birthday clear` | anyone | Delete your birthday |
+| `!birthday channel <#channel\|id>` | `MANAGE_GUILD` | Set the announcement channel |
+
+Announcements go to the configured channel (with a mention) **and** a DM to
+the person, on the first scheduler pass at/after `BIRTHDAY_ANNOUNCE_HOUR`
+local time (default 09:00 in `GUILD_TIMEZONE`). Each birthday is announced
+once per year. Feb 29 birthdays are celebrated on Feb 28 in non-leap years.
+
+## Leveling
+
+Chatting earns XP; levels are bragging rights only (no role perks):
+
+| Command | What |
+|---|---|
+| `!rank [@user]` | Your level, rank, XP progress bar, and message count |
+| `!leaderboard` | Top 10 chatters in the server |
+
+- Every non-bot, non-command message in a server counts toward your message
+  total; XP (15–25 per message) is awarded at most once per
+  `XP_COOLDOWN_SECONDS` (default 60).
+- Level curve: `level = floor(sqrt(xp / 100))` — level 1 at 100 XP, level 2
+  at 400, level 3 at 900, and so on.
+- Leveling up sends a **DM** (skipped silently if your DMs are closed).
+- Each server has its own leaderboard; XP is stored per user per guild.
 
 ## Bot permissions (OAuth2 invite)
 
@@ -123,10 +157,12 @@ app/
   config.py     # env/config loading
   db.py         # SQLite schema + connection
   utils.py      # shared helpers (ping roll, arg parsing)
-  scheduler.py  # recurring tasks (placeholder — used from Phase 3 on)
+  scheduler.py  # recurring tasks (birthday announcements)
   cogs/         # one module per feature (auto-loaded)
     lag.py      # !lag ping game
     average.py  # !average cheeky verdict
+    birthday.py # !birthday set/view/clear/channel
+    levels.py   # XP tracking, !rank, !leaderboard, level-up DMs
 ```
 
 ## Notes

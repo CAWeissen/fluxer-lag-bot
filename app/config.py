@@ -53,6 +53,14 @@ def _parse_bool(raw: str, default: bool) -> bool:
     return default
 
 
+def _parse_int(raw: str, default: int) -> int:
+    """Parse an int env value, falling back to default when unset/invalid."""
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
 BOT_TOKEN: str = os.getenv("BOT_TOKEN", "")
 PREFIX: str = os.getenv("PREFIX", "!")
 DATABASE_PATH: str = os.getenv("DATABASE_PATH", "data/lag.db")
@@ -74,6 +82,15 @@ GATEWAY_URL: str | None = _normalize_gateway_url(os.getenv("GATEWAY_URL", ""))
 GATEWAY_PRESENCE_ENABLED: bool = _parse_bool(
     os.getenv("GATEWAY_PRESENCE_ENABLED", ""), default=False
 )
+
+# Local hour (0-23, guild timezone) from which birthday announcements are
+# posted. The scheduler checks every 15 minutes and announces on the first
+# pass at or after this hour. Clamped to a valid hour.
+BIRTHDAY_ANNOUNCE_HOUR: int = min(23, max(0, _parse_int(os.getenv("BIRTHDAY_ANNOUNCE_HOUR", "9"), 9)))
+
+# Minimum seconds between XP gains per user (anti-spam cooldown for leveling).
+# Messages during the cooldown still count toward the message total.
+XP_COOLDOWN_SECONDS: int = max(0, _parse_int(os.getenv("XP_COOLDOWN_SECONDS", "60"), 60))
 
 _level_name = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 LOG_LEVEL: int = getattr(logging, _level_name, logging.INFO)

@@ -10,7 +10,7 @@ import os
 
 import fluxer
 
-from . import config, db
+from . import config, db, scheduler
 
 logger = logging.getLogger(__name__)
 
@@ -81,9 +81,13 @@ async def main() -> None:
             "effect."
         )
     db.init_db()
-    # Scheduler wiring (birthdays/anniversaries) lands in a later phase.
+    sched = scheduler.Scheduler(bot)
+    await sched.start()
     await load_extensions()
-    await bot.start(config.BOT_TOKEN)
+    try:
+        await bot.start(config.BOT_TOKEN)
+    finally:
+        await sched.stop()
 
 
 if __name__ == "__main__":
