@@ -1,10 +1,13 @@
-"""Leveling — XP for chatting, level-up DMs, `!rank` and `!leaderboard`.
+"""Leveling — XP for chatting, streaks, achievements, `!rank`/`!leaderboard`.
 
 Every non-bot, non-command message in a server counts toward the sender's
 message total; XP is additionally awarded at most once per
-`config.XP_COOLDOWN_SECONDS`. Level curve: `level = floor(sqrt(xp / 100))`
-(see utils.xp_for_level). Level-ups are announced via DM (logged, not
-retried, if DMs are closed) — rewards are bragging rights only, no perks.
+`config.XP_COOLDOWN_SECONDS`. Level curve: `level = floor(sqrt(xp / 50))`
+(see utils.xp_for_level). The same handler also updates the daily activity
+streak (utils.update_streak) and checks the achievement registry
+(app.achievements), awarding XP and DMing each unlock. Level-ups and
+achievement unlocks are announced via DM (logged, not retried, if DMs are
+closed) — rewards are bragging rights only, no perks.
 
 The `xp` table is keyed by (user_id, guild_id), so each server tracks its
 own leaderboard. The DB layer is synchronous, so the read-compute-write in
@@ -15,12 +18,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import fluxer
 from fluxer import Cog, Embed
 
-from .. import config, db, utils
+from .. import achievements, config, db, utils
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +31,7 @@ log = logging.getLogger(__name__)
 _USER_MENTION_RE = re.compile(r"<@!?(\d{15,})>")
 
 _LEVELUP_COLOR = 0x5865F2
+_ACHIEVEMENT_COLOR = 0xF1C40F
 
 
 def _parse_target_id(args: str, fallback: int | str) -> int | str:
@@ -58,7 +62,7 @@ class LevelsCog(Cog):
 
     @Cog.listener()
     async def on_message(self, message: fluxer.Message) -> None:
-        """Count eligible messages and award XP (with a cooldown)."""
+        """Count eligible messages, award XP, update the streak, check achievements."""
         if message.author.bot:
             return
         guild_id = self._guild_id_of(message)
@@ -68,29 +72,100 @@ class LevelsCog(Cog):
             return  # commands don't earn XP
 
         now = datetime.now(timezone.utc)
+        local = now.astimezone(utils.resolve_tz(config.GUILD_TIMEZONE))
+        today = local.date()
+
         row = db.get_xp(message.author.id, guild_id)
         old_xp = row["xp"] if row else 0
         old_level = row["level"] if row else 0
         messages = (row["messages"] if row else 0) + 1
+        night_owl = row["night_owl_messages"] if row else 0
+        early_bird = row["early_bird_messages"] if row else 0
 
+        # Cumulative time-of-day counters (guild tz, half-open windows:
+        # Night Owl 00:00-04:00, Early Bird 04:00-07:00).
+        if local.hour < 4:
+            night_owl += 1
+        elif local.hour < 7:
+            early_bird += 1
+
+        # XP gain (cooldown-gated).
         last_at = row["last_xp_gain_at"] if row else None
         granted = utils.cooldown_elapsed(last_at, now, config.XP_COOLDOWN_SECONDS)
         gain = utils.roll_xp_gain() if granted else 0
-        new_xp = old_xp + gain
-        new_level = utils.level_for_xp(new_xp)
+        xp_after_message = old_xp + gain
         last_at = now.isoformat() if granted else last_at
+
+        # Daily streak (guild-tz calendar).
+        streak_row = db.get_streak(message.author.id, guild_id)
+        last_active = (
+            date.fromisoformat(streak_row["last_active_date"])
+            if streak_row and streak_row["last_active_date"]
+            else None
+        )
+        new_current, new_longest, streak_changed = utils.update_streak(
+            streak_row["current_streak"] if streak_row else 0,
+            streak_row["longest_streak"] if streak_row else 0,
+            last_active,
+            today,
+        )
+        if streak_changed:
+            db.record_streak(
+                message.author.id,
+                guild_id,
+                current_streak=new_current,
+                longest_streak=new_longest,
+                last_active_date=today.isoformat(),
+            )
+
+        # Achievements: resolve unlocks (with cascades), then persist the final
+        # XP/level in a single write so award XP and message XP are never split.
+        state = achievements.AchievementState(
+            level=utils.level_for_xp(xp_after_message),
+            messages=messages,
+            current_streak=new_current,
+            night_owl_messages=night_owl,
+            early_bird_messages=early_bird,
+            days_since_last_message=(today - last_active).days if last_active else None,
+            years_since_join=self._tenure_years(message.author.id, guild_id, today),
+            earned=db.get_earned_achievements(message.author.id, guild_id),
+        )
+        unlocks, final_xp = achievements.resolve_unlocks(state, xp_after_message)
+        final_level = state.level
 
         db.record_xp_message(
             message.author.id,
             guild_id,
-            xp=new_xp,
-            level=new_level,
+            xp=final_xp,
+            level=final_level,
             messages=messages,
             last_xp_gain_at=last_at,
+            night_owl_messages=night_owl,
+            early_bird_messages=early_bird,
         )
 
-        if new_level > old_level:
-            await self._announce_level_up(message.author, new_level, new_xp)
+        earned_at = now.isoformat()
+        for unlock in unlocks:
+            db.record_achievement(
+                message.author.id, guild_id, unlock.achievement.id, earned_at
+            )
+            await self._announce_achievement(message.author, unlock)
+
+        if final_level > old_level:
+            await self._announce_level_up(message.author, final_level, final_xp)
+
+    def _tenure_years(
+        self, user_id: int | str, guild_id: int | str, today: date
+    ) -> int | None:
+        """Whole years of membership as of `today`, or None if the join date
+        is unknown. Used for the OG achievement (>= 1 year)."""
+        member = db.get_member(guild_id, user_id)
+        if not member or not member["joined_at"]:
+            return None
+        joined = utils.iso_date_in_tz(member["joined_at"], utils.resolve_tz(config.GUILD_TIMEZONE))
+        if joined is None:
+            return None
+        return (today - joined).days // 365
 
     @staticmethod
     def _guild_id_of(message: fluxer.Message) -> int | None:
@@ -123,6 +198,28 @@ class LevelsCog(Cog):
                 level,
             )
 
+    async def _announce_achievement(
+        self, user: fluxer.User, unlock: achievements.Unlock
+    ) -> None:
+        """DM an achievement unlock; log (don't retry) if DMs are closed."""
+        achievement = unlock.achievement
+        embed = Embed(
+            title=f"{achievement.emoji} Achievement unlocked: {achievement.name}!",
+            description=(
+                f"{user.mention} — {achievement.description} "
+                f"**+{unlock.xp} XP**"
+            ),
+            color=_ACHIEVEMENT_COLOR,
+        )
+        try:
+            await user.send(embed=embed)
+        except Exception:
+            log.warning(
+                "Could not DM %s about the %s achievement (DMs closed?).",
+                user.display_name,
+                achievement.name,
+            )
+
     # -- commands ------------------------------------------------------------
 
     @Cog.command()
@@ -151,11 +248,44 @@ class LevelsCog(Cog):
 
         name = ctx.author.display_name if is_self else await self._display_name(target_id)
         rank_line = f", rank **#{position}**" if position else ""
+        streak = db.get_streak(target_id, ctx.guild_id)
+        streak_line = ""
+        if streak and streak["current_streak"]:
+            streak_line = (
+                f"\n🔥 **{streak['current_streak']}-day streak** "
+                f"(best: {streak['longest_streak']})"
+            )
         await ctx.reply(
             f"📊 **{name}** — Level **{level}**{rank_line}\n"
             f"{bar} {row['xp'] - base}/{span} XP into level {level + 1} "
             f"({row['xp']} XP total)\n"
-            f"💬 {row['messages']} messages counted"
+            f"💬 {row['messages']} messages counted{streak_line}"
+        )
+
+    @Cog.command()
+    async def achievements(self, ctx: fluxer.Message, *, args: str = "") -> None:
+        """Show earned achievements. Usage: !achievements [@user]"""
+        if ctx.guild_id is None:
+            await ctx.reply("This command can only be used in a server.")
+            return
+
+        target_id = _parse_target_id(args, ctx.author.id)
+        is_self = str(target_id) == str(ctx.author.id)
+        name = ctx.author.display_name if is_self else await self._display_name(target_id)
+
+        earned = db.get_earned_achievements(target_id, ctx.guild_id)
+        unlocked = [a for a in achievements.ACHIEVEMENTS if a.id in earned]
+        if not unlocked:
+            await ctx.reply(
+                f"🏅 **{name}** hasn't unlocked any achievements yet — "
+                "keep chatting to earn some!"
+            )
+            return
+
+        lines = [f"{a.emoji} **{a.name}** — {a.description}" for a in unlocked]
+        await ctx.reply(
+            f"🏅 **{name}** — {len(unlocked)}/{len(achievements.ACHIEVEMENTS)} achievements\n"
+            + "\n".join(lines)
         )
 
     @Cog.command()

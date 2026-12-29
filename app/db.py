@@ -20,16 +20,16 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     rules_channel_id    TEXT,
     member_role_id      TEXT,
     birthday_channel_id TEXT,
-    welcome_channel_id  TEXT,
     timezone            TEXT NOT NULL DEFAULT 'UTC'
 );
 
 -- Membership / verification state
 CREATE TABLE IF NOT EXISTS members (
-    guild_id    TEXT NOT NULL,
-    user_id     TEXT NOT NULL,
-    joined_at   TEXT,
-    verified_at TEXT,
+    guild_id              TEXT NOT NULL,
+    user_id               TEXT NOT NULL,
+    joined_at             TEXT,
+    verified_at           TEXT,
+    last_anniversary_year INTEGER,          -- anniversary announced in this year
     PRIMARY KEY (guild_id, user_id)
 );
 
@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS xp (
     level           INTEGER NOT NULL DEFAULT 0,
     messages        INTEGER NOT NULL DEFAULT 0,
     last_xp_gain_at TEXT,                 -- cooldown gate
+    night_owl_messages INTEGER NOT NULL DEFAULT 0,  -- cumulative msgs sent 00:00-03:59
+    early_bird_messages INTEGER NOT NULL DEFAULT 0, -- cumulative msgs sent 04:00-06:59
     PRIMARY KEY (user_id, guild_id)
 );
 
@@ -64,7 +66,7 @@ CREATE TABLE IF NOT EXISTS streaks (
     PRIMARY KEY (user_id, guild_id)
 );
 
--- Earned badges / achievements (definitions live in code, not a table)
+-- Earned achievements (definitions live in code, not a table)
 CREATE TABLE IF NOT EXISTS achievements (
     user_id        TEXT NOT NULL,
     guild_id       TEXT NOT NULL,
@@ -87,13 +89,36 @@ def get_connection() -> sqlite3.Connection:
 
 
 def init_db() -> None:
-    """Create any missing tables. Safe to call on every startup."""
+    """Create any missing tables and apply column migrations.
+
+    Safe to call on every startup: CREATE TABLE IF NOT EXISTS plus additive
+    ALTER TABLEs guarded by a PRAGMA check.
+    """
     conn = get_connection()
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.commit()
     finally:
         conn.close()
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Additive schema migrations for tables that already exist in the wild."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(members)")}
+    if "last_anniversary_year" not in cols:
+        conn.execute("ALTER TABLE members ADD COLUMN last_anniversary_year INTEGER")
+
+    # Time-of-day message counters (achievements: Night Owl / Early Bird).
+    xp_cols = {row[1] for row in conn.execute("PRAGMA table_info(xp)")}
+    if "night_owl_messages" not in xp_cols:
+        conn.execute(
+            "ALTER TABLE xp ADD COLUMN night_owl_messages INTEGER NOT NULL DEFAULT 0"
+        )
+    if "early_bird_messages" not in xp_cols:
+        conn.execute(
+            "ALTER TABLE xp ADD COLUMN early_bird_messages INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -108,7 +133,6 @@ GUILD_SETTING_COLUMNS = frozenset(
         "rules_channel_id",
         "member_role_id",
         "birthday_channel_id",
-        "welcome_channel_id",
         "timezone",
     }
 )
@@ -244,26 +268,35 @@ def record_xp_message(
     level: int,
     messages: int,
     last_xp_gain_at: str | None,
+    night_owl_messages: int = 0,
+    early_bird_messages: int = 0,
 ) -> None:
     """Upsert the full xp state for one user+guild.
 
     The caller computes the new totals (see the levels cog); this just
     persists them. All fields are written explicitly so a row is never
-    partially updated.
+    partially updated — callers must pass the current time-of-day counters
+    (read from the existing row and incremented), not leave them at default.
     """
     conn = get_connection()
     try:
         conn.execute(
             """
-            INSERT INTO xp (user_id, guild_id, xp, level, messages, last_xp_gain_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO xp (user_id, guild_id, xp, level, messages, last_xp_gain_at,
+                            night_owl_messages, early_bird_messages)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, guild_id) DO UPDATE SET
                 xp = excluded.xp,
                 level = excluded.level,
                 messages = excluded.messages,
-                last_xp_gain_at = excluded.last_xp_gain_at
+                last_xp_gain_at = excluded.last_xp_gain_at,
+                night_owl_messages = excluded.night_owl_messages,
+                early_bird_messages = excluded.early_bird_messages
             """,
-            (str(user_id), str(guild_id), xp, level, messages, last_xp_gain_at),
+            (
+                str(user_id), str(guild_id), xp, level, messages, last_xp_gain_at,
+                night_owl_messages, early_bird_messages,
+            ),
         )
         conn.commit()
     finally:
@@ -313,5 +346,203 @@ def get_leaderboard(guild_id: int | str, limit: int = 10) -> list[sqlite3.Row]:
             (str(guild_id), limit),
         )
         return cur.fetchall()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Streaks
+# ---------------------------------------------------------------------------
+
+
+def get_streak(user_id: int | str, guild_id: int | str) -> sqlite3.Row | None:
+    """Return the streaks row for a user in a guild, or None if untracked."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "SELECT * FROM streaks WHERE user_id = ? AND guild_id = ?",
+            (str(user_id), str(guild_id)),
+        )
+        return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def record_streak(
+    user_id: int | str,
+    guild_id: int | str,
+    *,
+    current_streak: int,
+    longest_streak: int,
+    last_active_date: str,
+) -> None:
+    """Upsert the full streak state for one user+guild.
+
+    `last_active_date` is a YYYY-MM-DD string in the guild timezone. The
+    caller computes the new values (see utils.update_streak); this persists.
+    """
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO streaks (user_id, guild_id, current_streak, longest_streak,
+                                 last_active_date)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, guild_id) DO UPDATE SET
+                current_streak = excluded.current_streak,
+                longest_streak = excluded.longest_streak,
+                last_active_date = excluded.last_active_date
+            """,
+            (str(user_id), str(guild_id), current_streak, longest_streak, last_active_date),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Achievements
+# ---------------------------------------------------------------------------
+
+
+def get_earned_achievements(user_id: int | str, guild_id: int | str) -> set[str]:
+    """Set of achievement ids a user has earned in a guild."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "SELECT achievement_id FROM achievements WHERE user_id = ? AND guild_id = ?",
+            (str(user_id), str(guild_id)),
+        )
+        return {row[0] for row in cur.fetchall()}
+    finally:
+        conn.close()
+
+
+def record_achievement(
+    user_id: int | str, guild_id: int | str, achievement_id: str, earned_at: str
+) -> bool:
+    """Record a newly earned achievement. Returns False if it was already earned."""
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO achievements (user_id, guild_id, achievement_id, earned_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (str(user_id), str(guild_id), achievement_id, earned_at),
+        )
+        inserted = conn.execute("SELECT changes()").fetchone()[0] > 0
+        conn.commit()
+        return inserted
+    finally:
+        conn.close()
+
+
+def get_achievement_history(user_id: int | str, guild_id: int | str) -> list[sqlite3.Row]:
+    """All earned achievements for a user in a guild, oldest first."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            SELECT achievement_id, earned_at FROM achievements
+            WHERE user_id = ? AND guild_id = ?
+            ORDER BY earned_at ASC
+            """,
+            (str(user_id), str(guild_id)),
+        )
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Members / join anniversaries
+# ---------------------------------------------------------------------------
+
+
+def get_member(guild_id: int | str, user_id: int | str) -> sqlite3.Row | None:
+    """Return the members row for a user in a guild, or None if untracked."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "SELECT * FROM members WHERE guild_id = ? AND user_id = ?",
+            (str(guild_id), str(user_id)),
+        )
+        return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def record_member_join(guild_id: int | str, user_id: int | str, joined_at: str | None) -> None:
+    """Record a member's join (from the gateway event).
+
+    INSERT OR IGNORE: the first known join time wins and is never overwritten.
+    `joined_at` may be None if the event lacked it; a later backfill can fill
+    it in via upsert_member_join().
+    """
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO members (guild_id, user_id, joined_at)
+            VALUES (?, ?, ?)
+            """,
+            (str(guild_id), str(user_id), joined_at),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def upsert_member_join(guild_id: int | str, user_id: int | str, joined_at: str) -> None:
+    """Backfill a member's join time from the REST API.
+
+    Fills in rows that are missing `joined_at` but never overwrites a join
+    time we already recorded from a gateway event.
+    """
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO members (guild_id, user_id, joined_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                joined_at = COALESCE(members.joined_at, excluded.joined_at)
+            """,
+            (str(guild_id), str(user_id), joined_at),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_members_with_joined_at(guild_id: int | str) -> list[sqlite3.Row]:
+    """All members of a guild whose join date is known (for anniversaries)."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            SELECT user_id, joined_at, last_anniversary_year FROM members
+            WHERE guild_id = ? AND joined_at IS NOT NULL
+            """,
+            (str(guild_id),),
+        )
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def mark_anniversary_announced(guild_id: int | str, user_id: int | str, year: int) -> None:
+    """Record that a member's anniversary was announced in `year`."""
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            UPDATE members SET last_anniversary_year = ?
+            WHERE guild_id = ? AND user_id = ?
+            """,
+            (year, str(guild_id), str(user_id)),
+        )
+        conn.commit()
     finally:
         conn.close()

@@ -31,31 +31,31 @@ from app import db, utils  # noqa: E402
 
 def test_xp_for_level_thresholds():
     assert utils.xp_for_level(0) == 0
-    assert utils.xp_for_level(1) == 100
-    assert utils.xp_for_level(2) == 400
-    assert utils.xp_for_level(3) == 900
-    assert utils.xp_for_level(10) == 10_000
+    assert utils.xp_for_level(1) == 50
+    assert utils.xp_for_level(2) == 200
+    assert utils.xp_for_level(3) == 450
+    assert utils.xp_for_level(10) == 5_000
 
 
 def test_level_for_xp_boundaries():
     assert utils.level_for_xp(0) == 0
-    assert utils.level_for_xp(99) == 0
-    assert utils.level_for_xp(100) == 1
-    assert utils.level_for_xp(399) == 1
-    assert utils.level_for_xp(400) == 2
-    assert utils.level_for_xp(899) == 2
-    assert utils.level_for_xp(900) == 3
-    assert utils.level_for_xp(10_000) == 10
+    assert utils.level_for_xp(49) == 0
+    assert utils.level_for_xp(50) == 1
+    assert utils.level_for_xp(199) == 1
+    assert utils.level_for_xp(200) == 2
+    assert utils.level_for_xp(449) == 2
+    assert utils.level_for_xp(450) == 3
+    assert utils.level_for_xp(5_000) == 10
 
 
 def test_level_curve_matches_sqrt_definition():
-    # level = floor(sqrt(xp / 100)) — cross-check the integer implementation
+    # level = floor(sqrt(xp / 50)) — cross-check the integer implementation
     # against the floating-point definition from PLAN.md over a broad sweep.
     import math
 
     rng = random.Random(42)
     for xp in list(range(0, 2_000)) + [rng.randrange(0, 1_000_000) for _ in range(500)]:
-        expected = math.floor(math.sqrt(xp / 100))
+        expected = math.floor(math.sqrt(xp / 50))
         assert utils.level_for_xp(xp) == expected, xp
 
 
@@ -65,12 +65,12 @@ def test_level_and_xp_roundtrip():
 
 
 def test_xp_progress():
-    # Level 2 (400..899): 550 XP -> 150 into level 2, next level at 900.
-    assert utils.xp_progress(550) == (2, 150, 900)
+    # Level 2 (200..449): 350 XP -> 150 into level 2, next level at 450.
+    assert utils.xp_progress(350) == (2, 150, 450)
     # Exactly on a threshold: 0 into the new level.
-    assert utils.xp_progress(400) == (2, 0, 900)
-    # Level 0: 50 XP -> 50 into level 0, next at 100.
-    assert utils.xp_progress(50) == (0, 50, 100)
+    assert utils.xp_progress(200) == (2, 0, 450)
+    # Level 0: 25 XP -> 25 into level 0, next at 50.
+    assert utils.xp_progress(25) == (0, 25, 50)
 
 
 def test_roll_xp_gain_range():

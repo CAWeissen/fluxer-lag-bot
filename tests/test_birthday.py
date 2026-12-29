@@ -74,24 +74,24 @@ def test_parse_future_year_capped_at_current():
 
 
 # ---------------------------------------------------------------------------
-# birthday_matches_today
+# month_day_matches_today (birthdays + anniversaries)
 # ---------------------------------------------------------------------------
 
 
 def test_matches_exact_day():
-    assert utils.birthday_matches_today(3, 14, date(2026, 3, 14)) is True
-    assert utils.birthday_matches_today(3, 14, date(2026, 3, 15)) is False
-    assert utils.birthday_matches_today(12, 31, date(2026, 1, 1)) is False
+    assert utils.month_day_matches_today(3, 14, date(2026, 3, 14)) is True
+    assert utils.month_day_matches_today(3, 14, date(2026, 3, 15)) is False
+    assert utils.month_day_matches_today(12, 31, date(2026, 1, 1)) is False
 
 
 def test_feb29_rule():
     # Non-leap year: celebrated on Feb 28.
-    assert utils.birthday_matches_today(2, 29, date(2027, 2, 28)) is True
+    assert utils.month_day_matches_today(2, 29, date(2027, 2, 28)) is True
     # Leap year: only on Feb 29 itself.
-    assert utils.birthday_matches_today(2, 29, date(2028, 2, 29)) is True
-    assert utils.birthday_matches_today(2, 29, date(2028, 2, 28)) is False
+    assert utils.month_day_matches_today(2, 29, date(2028, 2, 29)) is True
+    assert utils.month_day_matches_today(2, 29, date(2028, 2, 28)) is False
     # Never rolls to Mar 1.
-    assert utils.birthday_matches_today(2, 29, date(2027, 3, 1)) is False
+    assert utils.month_day_matches_today(2, 29, date(2027, 3, 1)) is False
 
 
 # ---------------------------------------------------------------------------

@@ -6,6 +6,8 @@ import math
 import random
 import re
 from datetime import date, datetime, timezone
+from functools import lru_cache
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # LAG ping tiers: (upper bound in ms, label, emoji), evaluated low -> high.
 PING_TIERS: list[tuple[float, str, str]] = [
@@ -64,6 +66,7 @@ AVERAGE_VERDICTS: list[tuple[str, str]] = [
     ("Average Joe", "Workin' hard and hardly workin'"),
     ("Participation trophy average", "You were there! You did a thing! That deserves something"),
     ("Famously average", "Your feats are well known, for better or for worse"),
+    ("Professionally average", "Middle management suits you"),
 ]
 
 
@@ -130,17 +133,31 @@ def parse_birthday_date(text: str, *, today: date | None = None) -> tuple[int, i
     return month, day, year
 
 
-def birthday_matches_today(month: int, day: int, today: date) -> bool:
+def month_day_matches_today(month: int, day: int, today: date) -> bool:
     """True if the given month/day falls on `today`.
 
-    Feb 29 birthdays are celebrated on Feb 28 in non-leap years (and only
-    on Feb 29 itself in leap years).
+    Generic "is this celebration due today" check, used for birthdays and
+    join anniversaries alike. Feb 29 dates are celebrated on Feb 28 in
+    non-leap years (and only on Feb 29 itself in leap years).
     """
     if (month, day) == (today.month, today.day):
         return True
     if (month, day) == (2, 29) and (today.month, today.day) == (2, 28):
         return not calendar.isleap(today.year)
     return False
+
+
+def anniversary_years(joined: date, today: date) -> int | None:
+    """The anniversary milestone number for `today`, or None if under a year.
+
+    Callers should invoke this on an anniversary date (see
+    month_day_matches_today): the milestone in year Y for someone who joined
+    in year J is simply Y - J. For Feb 29 joiners celebrated on Feb 28 in
+    non-leap years this counts the celebration itself (joined 2024-02-29 ->
+    milestone 3 on 2027-02-28), matching the roll-over rule.
+    """
+    years = today.year - joined.year
+    return years if years >= 1 else None
 
 
 def format_month_day(month: int, day: int) -> str:
@@ -171,8 +188,8 @@ def age_as_of(year: int | None, month: int, day: int, on: date) -> int | None:
 XP_GAIN_MIN = 15
 XP_GAIN_MAX = 25
 
-# XP needed to *reach* level N is 100 * N^2 (level 1 = 100, 2 = 400, 3 = 900...).
-# Equivalently, level = floor(sqrt(xp / 100)).
+# XP needed to *reach* level N is 50 * N^2 (level 1 = 50, 2 = 200, 3 = 450...).
+# Equivalently, level = floor(sqrt(xp / 50)).
 
 
 def roll_xp_gain(rng: random.Random | None = None) -> int:
@@ -182,15 +199,15 @@ def roll_xp_gain(rng: random.Random | None = None) -> int:
 
 
 def xp_for_level(level: int) -> int:
-    """Total XP required to reach `level` (0 -> 0, 1 -> 100, 2 -> 400, ...)."""
-    return 100 * level * level
+    """Total XP required to reach `level` (0 -> 0, 1 -> 50, 2 -> 200, ...)."""
+    return 50 * level * level
 
 
 def level_for_xp(xp: int) -> int:
-    """Level reached at `xp` total XP: floor(sqrt(xp / 100)), computed exactly."""
+    """Level reached at `xp` total XP: floor(sqrt(xp / 50)), computed exactly."""
     if xp < 0:
         raise ValueError("xp must be >= 0")
-    return math.isqrt(xp // 100)
+    return math.isqrt(xp // 50)
 
 
 def xp_progress(xp: int) -> tuple[int, int, int]:
@@ -219,3 +236,74 @@ def cooldown_elapsed(last_xp_gain_at: str | None, now: datetime, cooldown_second
     if last.tzinfo is None:
         last = last.replace(tzinfo=timezone.utc)
     return (now - last).total_seconds() >= cooldown_seconds
+
+
+# ---------------------------------------------------------------------------
+# Streak helpers (pure — no DB/network, so they are easy to test)
+# ---------------------------------------------------------------------------
+
+
+def update_streak(
+    current: int,
+    longest: int,
+    last_active: date | None,
+    today: date,
+) -> tuple[int, int, bool]:
+    """Apply one day of activity to a streak.
+
+    Returns ``(current, longest, changed)`` using the guild-timezone calendar:
+
+    - no previous activity (``last_active is None``) → the streak starts at 1
+    - ``today`` is the same day as ``last_active`` → no-op (already counted)
+    - gap of 1 day → ``current += 1``
+    - gap of 2 days (missed exactly one day) → **1-day grace:** the streak is
+      preserved but does not increment
+    - gap of 3+ days → the streak resets to 1
+
+    ``longest`` tracks the all-time best. ``changed`` is False only for the
+    same-day no-op, so callers can skip the DB write.
+    """
+    if last_active is None:
+        return 1, max(longest, 1), True
+    gap = (today - last_active).days
+    if gap <= 0:
+        # Same day (or clock skew): nothing to do.
+        return current, longest, False
+    if gap == 1:
+        current += 1
+    elif gap >= 3:
+        current = 1
+    # gap == 2: grace — preserve the streak, no increment.
+    longest = max(longest, current)
+    return current, longest, True
+
+
+# ---------------------------------------------------------------------------
+# Timezone helpers (shared by the leveling/achievement pipeline)
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=None)
+def resolve_tz(name: str) -> ZoneInfo:
+    """Resolve a timezone name, falling back to UTC when it is invalid."""
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("UTC")
+
+
+def iso_date_in_tz(value: str | None, tz: ZoneInfo) -> date | None:
+    """Calendar date of an ISO-8601 timestamp, as seen in `tz`.
+
+    Naive timestamps are assumed to be UTC. Returns None for empty or
+    unparseable values.
+    """
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(tz).date()

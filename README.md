@@ -9,10 +9,10 @@ See [PLAN.md](PLAN.md) for the full roadmap and design decisions.
 
 ## Current status
 
-Phase 0 (scaffold), the `!lag` ping game, the `!average` command, Phase 3
-(birthdays), and Phase 4 (leveling) are implemented. Remaining: the rules gate
-(Phase 2) and social features — welcome/anniversaries (Phase 5), streaks/
-badges (Phase 6). All are specced in PLAN.md.
+Phases 0–6 are implemented: the `!lag` ping game, the `!average` command,
+birthdays, leveling, welcome DMs, join anniversaries, and streaks +
+achievements. Remaining: the rules gate (Phase 2) and voice
+time/streaming stats (Phase 7). All are specced in PLAN.md.
 
 ## Birthdays
 
@@ -36,16 +36,37 @@ Chatting earns XP; levels are bragging rights only (no role perks):
 
 | Command | What |
 |---|---|
-| `!rank [@user]` | Your level, rank, XP progress bar, and message count |
+| `!rank [@user]` | Your level, rank, XP progress bar, message count, and streak |
+| `!achievements [@user]` | Achievements you've unlocked (and their XP rewards) |
 | `!leaderboard` | Top 10 chatters in the server |
 
 - Every non-bot, non-command message in a server counts toward your message
   total; XP (15–25 per message) is awarded at most once per
   `XP_COOLDOWN_SECONDS` (default 60).
-- Level curve: `level = floor(sqrt(xp / 100))` — level 1 at 100 XP, level 2
-  at 400, level 3 at 900, and so on.
+- Level curve: `level = floor(sqrt(xp / 50))` — level 1 at 50 XP, level 2
+  at 200, level 3 at 450, and so on.
 - Leveling up sends a **DM** (skipped silently if your DMs are closed).
+- **Streaks:** chatting on consecutive days (guild timezone) builds a daily
+  streak. Missing exactly one day is forgiven (the streak survives but doesn't
+  grow); missing two or more resets it. Your best streak is kept forever.
+- **Achievements:** 23 milestones (Night Owl, Early Bird, level/message/streak
+  tiers, OG, Return of the King). Each unlock sends a DM and awards XP —
+  Night Owl / Early Bird give a flat +100, the rest give a level-scaled bonus.
 - Each server has its own leaderboard; XP is stored per user per guild.
+
+## Welcome & anniversaries
+
+No commands — these happen automatically:
+
+- **Welcome:** when someone joins, the bot DMs them a greeting (template
+  configurable via `WELCOME_TEMPLATE` with `{member}` / `{server}`
+  placeholders). The join date is recorded for anniversaries; a one-time
+  backfill on startup fetches join dates for members who joined before the
+  bot was added.
+- **Anniversary:** on the anniversary of their join date (first one after a
+  full year), the bot DMs a celebration — same scheduling window as
+  birthdays (`BIRTHDAY_ANNOUNCE_HOUR` in `GUILD_TIMEZONE`), once per year.
+  Feb 29 joiners are celebrated on Feb 28 in non-leap years.
 
 ## Bot permissions (OAuth2 invite)
 
@@ -153,16 +174,19 @@ rebuilds.
 
 ```
 app/
-  main.py       # entry point: builds the Bot, loads cogs, runs
-  config.py     # env/config loading
-  db.py         # SQLite schema + connection
-  utils.py      # shared helpers (ping roll, arg parsing)
-  scheduler.py  # recurring tasks (birthday announcements)
-  cogs/         # one module per feature (auto-loaded)
-    lag.py      # !lag ping game
-    average.py  # !average cheeky verdict
-    birthday.py # !birthday set/view/clear/channel
-    levels.py   # XP tracking, !rank, !leaderboard, level-up DMs
+  main.py          # entry point: builds the Bot, loads cogs, runs
+  config.py        # env/config loading
+  db.py            # SQLite schema + connection
+  utils.py         # shared helpers (ping roll, arg parsing, XP curve, dates, streaks)
+  achievements.py  # achievement registry + award logic (pure, testable)
+  scheduler.py     # recurring tasks (birthday + anniversary announcements)
+  cogs/            # one module per feature (auto-loaded)
+    lag.py         # !lag ping game
+    average.py     # !average cheeky verdict
+    birthday.py    # !birthday set/view/clear/channel
+    levels.py      # XP tracking, streaks, achievements, !rank/!achievements/!leaderboard
+    welcome.py     # welcome DMs on join, join-date tracking + backfill
+tests/             # dependency-free test suites (run directly or via pytest)
 ```
 
 ## Notes

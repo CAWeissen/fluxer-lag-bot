@@ -92,6 +92,11 @@ BIRTHDAY_ANNOUNCE_HOUR: int = min(23, max(0, _parse_int(os.getenv("BIRTHDAY_ANNO
 # Messages during the cooldown still count toward the message total.
 XP_COOLDOWN_SECONDS: int = max(0, _parse_int(os.getenv("XP_COOLDOWN_SECONDS", "60"), 60))
 
+# Welcome DM sent when a member joins, with {member} and {server} placeholders.
+# A template that fails to render falls back to the default at runtime.
+DEFAULT_WELCOME_TEMPLATE = "Welcome to **{server}**, {member}! 🎉 Glad to have you here."
+WELCOME_TEMPLATE: str = os.getenv("WELCOME_TEMPLATE", "").strip() or DEFAULT_WELCOME_TEMPLATE
+
 _level_name = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 LOG_LEVEL: int = getattr(logging, _level_name, logging.INFO)
 

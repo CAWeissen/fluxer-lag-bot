@@ -1,4 +1,4 @@
-"""Recurring background tasks (birthdays now; anniversaries/reminders later).
+"""Recurring background tasks (birthdays + join anniversaries).
 
 Tasks are coroutines registered with the Scheduler and tied to the bot's
 lifetime. Each task must be defensive: wrap its body so one bad cycle can't
@@ -21,10 +21,10 @@ from . import config, db, utils
 
 log = logging.getLogger(__name__)
 
-# How often the birthday loop evaluates due dates. Announcements are gated to
-# BIRTHDAY_ANNOUNCE_HOUR (local time), so this only controls announcement
+# How often the announcement loops evaluate due dates. Announcements are gated
+# to BIRTHDAY_ANNOUNCE_HOUR (local time), so this only controls announcement
 # latency (<= 15 min) and keeps restart catch-up prompt.
-_BIRTHDAY_CHECK_INTERVAL = 15 * 60
+_ANNOUNCE_CHECK_INTERVAL = 15 * 60
 
 
 @lru_cache(maxsize=None)
@@ -48,7 +48,7 @@ async def birthday_announcement_loop(bot: fluxer.Bot) -> None:
     """
     log.info(
         "Birthday announcements active (checks every %ds, from %02d:00 %s).",
-        _BIRTHDAY_CHECK_INTERVAL,
+        _ANNOUNCE_CHECK_INTERVAL,
         config.BIRTHDAY_ANNOUNCE_HOUR,
         config.GUILD_TIMEZONE,
     )
@@ -57,7 +57,7 @@ async def birthday_announcement_loop(bot: fluxer.Bot) -> None:
             await _announce_due_birthdays(bot)
         except Exception:
             log.exception("Birthday announcement pass failed; retrying next cycle.")
-        await asyncio.sleep(_BIRTHDAY_CHECK_INTERVAL)
+        await asyncio.sleep(_ANNOUNCE_CHECK_INTERVAL)
 
 
 async def _announce_due_birthdays(bot: fluxer.Bot) -> None:
@@ -86,7 +86,7 @@ async def _announce_due_birthdays(bot: fluxer.Bot) -> None:
         local = now_utc.astimezone(tz)
         today = local.date()
 
-        if not utils.birthday_matches_today(row["month"], row["day"], today):
+        if not utils.month_day_matches_today(row["month"], row["day"], today):
             continue
         if row["last_announced_year"] == today.year:
             continue
@@ -137,6 +137,112 @@ async def _announce_one(
         log.warning("Could not DM %s about their birthday (DMs closed?).", user.display_name)
 
 
+def _join_date_in_tz(value: str | None, tz: ZoneInfo) -> date | None:
+    """Calendar date of a joined_at timestamp, as seen in `tz`."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(tz).date()
+
+
+async def anniversary_loop(bot: fluxer.Bot) -> None:
+    """DM join anniversaries that are due, once per member per year.
+
+    Mirrors the birthday loop: every 15 minutes, members whose join date
+    falls on today (guild timezone, Feb 29 rolls to Feb 28 in non-leap years)
+    get a DM on the first pass at/after BIRTHDAY_ANNOUNCE_HOUR, unless one was
+    already sent this year. First anniversaries start at one full year.
+    """
+    log.info(
+        "Anniversary announcements active (checks every %ds, from %02d:00 %s).",
+        _ANNOUNCE_CHECK_INTERVAL,
+        config.BIRTHDAY_ANNOUNCE_HOUR,
+        config.GUILD_TIMEZONE,
+    )
+    while True:
+        try:
+            await _announce_due_anniversaries(bot)
+        except Exception:
+            log.exception("Anniversary announcement pass failed; retrying next cycle.")
+        await asyncio.sleep(_ANNOUNCE_CHECK_INTERVAL)
+
+
+async def _announce_due_anniversaries(bot: fluxer.Bot) -> None:
+    guilds = bot.guilds
+    if not guilds:
+        log.debug("Not in any guild yet — skipping anniversary pass.")
+        return
+    # Join dates are per-guild; this bot serves a single guild (see the
+    # birthday loop for the same assumption).
+    guild = guilds[0]
+
+    rows = db.get_members_with_joined_at(guild.id)
+    if not rows:
+        return
+
+    tz = _resolve_tz(config.GUILD_TIMEZONE)
+    local = datetime.now(timezone.utc).astimezone(tz)
+    today = local.date()
+    if local.hour < config.BIRTHDAY_ANNOUNCE_HOUR:
+        return
+
+    server_name = guild.name or "LAG"
+    for row in rows:
+        joined = _join_date_in_tz(row["joined_at"], tz)
+        if joined is None:
+            continue
+        if not utils.month_day_matches_today(joined.month, joined.day, today):
+            continue
+        years = utils.anniversary_years(joined, today)
+        if years is None:
+            continue  # less than a year — nothing to celebrate yet
+        if row["last_anniversary_year"] == today.year:
+            continue
+
+        log.info(
+            "Anniversary due: user %s in guild %s (%d year(s)).",
+            row["user_id"],
+            guild.id,
+            years,
+        )
+        await _announce_anniversary(bot, row, years, server_name)
+        # Mark regardless of delivery success (same rationale as birthdays):
+        # a closed DM should log, not retry every 15 minutes all day.
+        db.mark_anniversary_announced(guild.id, row["user_id"], today.year)
+
+
+async def _announce_anniversary(
+    bot: fluxer.Bot, row: Any, years: int, server_name: str
+) -> None:
+    try:
+        user = await bot.fetch_user(str(row["user_id"]))
+    except Exception:
+        log.warning("Could not fetch user %s for anniversary announcement.", row["user_id"])
+        return
+
+    year_word = "year" if years == 1 else "years"
+    embed = Embed(
+        title="🎉 Join Anniversary!",
+        description=(
+            f"Happy anniversary, {user.mention}! You've been in **{server_name}** "
+            f"for **{years} {year_word}** — thanks for being part of the crew! 🎉"
+        ),
+        color=0xF1C40F,
+    )
+    try:
+        await user.send(embed=embed)
+    except Exception:
+        log.warning(
+            "Could not DM %s about their anniversary (DMs closed?).",
+            user.display_name,
+        )
+
+
 class Scheduler:
     """Holds long-running background tasks tied to the bot's lifetime."""
 
@@ -146,6 +252,7 @@ class Scheduler:
 
     async def start(self) -> None:
         self.add_task(birthday_announcement_loop(self.bot))
+        self.add_task(anniversary_loop(self.bot))
         log.info("Scheduler started.")
 
     async def stop(self) -> None:
