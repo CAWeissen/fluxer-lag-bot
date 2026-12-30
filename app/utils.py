@@ -307,3 +307,36 @@ def iso_date_in_tz(value: str | None, tz: ZoneInfo) -> date | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(tz).date()
+
+
+# ---------------------------------------------------------------------------
+# Voice session helpers
+# ---------------------------------------------------------------------------
+
+
+def session_seconds(started_at: str, ended_at: str | None, now: datetime) -> float:
+    """Duration of a voice session in seconds.
+
+    In-progress sessions (`ended_at` is None) are measured up to `now`.
+    Clock-skew/bad data can never yield a negative duration.
+    """
+    start = datetime.fromisoformat(started_at)
+    end = datetime.fromisoformat(ended_at) if ended_at else now
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    return max(0.0, (end - start).total_seconds())
+
+
+def voice_seconds_by_kind(rows: list) -> dict[str, float]:
+    """Total seconds per session kind ('voice'/'stream') from `voice_sessions`
+    rows. In-progress sessions count up to now; missing kinds are 0."""
+    now = datetime.now(timezone.utc)
+    totals: dict[str, float] = {}
+    for row in rows:
+        kind = row["kind"]
+        totals[kind] = totals.get(kind, 0.0) + session_seconds(
+            row["started_at"], row["ended_at"], now
+        )
+    return totals

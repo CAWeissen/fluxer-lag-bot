@@ -118,6 +118,11 @@ class LevelsCog(Cog):
                 last_active_date=today.isoformat(),
             )
 
+        # Cumulative voice/stream time (open sessions count up to now).
+        voice_totals = utils.voice_seconds_by_kind(
+            db.get_voice_sessions(guild_id, user_id=message.author.id)
+        )
+
         # Achievements: resolve unlocks (with cascades), then persist the final
         # XP/level in a single write so award XP and message XP are never split.
         state = achievements.AchievementState(
@@ -128,6 +133,8 @@ class LevelsCog(Cog):
             early_bird_messages=early_bird,
             days_since_last_message=(today - last_active).days if last_active else None,
             years_since_join=self._tenure_years(message.author.id, guild_id, today),
+            voice_seconds=voice_totals.get("voice", 0.0),
+            stream_seconds=voice_totals.get("stream", 0.0),
             earned=db.get_earned_achievements(message.author.id, guild_id),
         )
         unlocks, final_xp = achievements.resolve_unlocks(state, xp_after_message)
@@ -166,6 +173,83 @@ class LevelsCog(Cog):
         if joined is None:
             return None
         return (today - joined).days // 365
+
+    async def evaluate_voice_achievements(
+        self, user_id: int | str, guild_id: int | str
+    ) -> None:
+        """Check achievements after a voice session ends (called by the voice
+        cog when a session closes — disconnect, move, or stream toggle).
+
+        Everything except the voice totals is unchanged since the user's last
+        message, so the state snapshot is built straight from the DB and run
+        through the same resolve/award/announce pipeline as on_message.
+        """
+        now = datetime.now(timezone.utc)
+        local = now.astimezone(utils.resolve_tz(config.GUILD_TIMEZONE))
+        today = local.date()
+
+        row = db.get_xp(user_id, guild_id)
+        old_xp = row["xp"] if row else 0
+        old_level = row["level"] if row else 0
+        messages = row["messages"] if row else 0
+        night_owl = row["night_owl_messages"] if row else 0
+        early_bird = row["early_bird_messages"] if row else 0
+
+        streak_row = db.get_streak(user_id, guild_id)
+        last_active = (
+            date.fromisoformat(streak_row["last_active_date"])
+            if streak_row and streak_row["last_active_date"]
+            else None
+        )
+
+        voice_totals = utils.voice_seconds_by_kind(
+            db.get_voice_sessions(guild_id, user_id=user_id)
+        )
+
+        state = achievements.AchievementState(
+            level=utils.level_for_xp(old_xp),
+            messages=messages,
+            current_streak=streak_row["current_streak"] if streak_row else 0,
+            night_owl_messages=night_owl,
+            early_bird_messages=early_bird,
+            days_since_last_message=(today - last_active).days if last_active else None,
+            years_since_join=self._tenure_years(user_id, guild_id, today),
+            voice_seconds=voice_totals.get("voice", 0.0),
+            stream_seconds=voice_totals.get("stream", 0.0),
+            earned=db.get_earned_achievements(user_id, guild_id),
+        )
+        unlocks, final_xp = achievements.resolve_unlocks(state, old_xp)
+        if not unlocks:
+            return
+
+        # Persist the award XP; message/streak/time-of-day counters are
+        # unchanged (voice time doesn't touch them).
+        db.record_xp_message(
+            user_id,
+            guild_id,
+            xp=final_xp,
+            level=state.level,
+            messages=messages,
+            last_xp_gain_at=row["last_xp_gain_at"] if row else None,
+            night_owl_messages=night_owl,
+            early_bird_messages=early_bird,
+        )
+
+        # DMs need a User object; the voice event only carries ids. If the
+        # fetch fails, achievements are still recorded — just not announced.
+        try:
+            user = await self.bot.fetch_user(str(user_id))
+        except Exception:
+            user = None
+            log.warning("Could not fetch user %s for voice achievement DMs.", user_id)
+
+        earned_at = now.isoformat()
+        for unlock in unlocks:
+            db.record_achievement(user_id, guild_id, unlock.achievement.id, earned_at)
+            if user is not None:
+                await self._announce_achievement(user, unlock)
+        if user is not None and state.level > old_level:
+            await self._announce_level_up(user, state.level, final_xp)
 
     @staticmethod
     def _guild_id_of(message: fluxer.Message) -> int | None:

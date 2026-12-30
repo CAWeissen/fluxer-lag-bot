@@ -59,6 +59,8 @@ class AchievementState:
     early_bird_messages: int
     days_since_last_message: int | None  # None = first message ever
     years_since_join: int | None  # None = join date unknown
+    voice_seconds: float = 0.0  # cumulative voice-call time (incl. streaming)
+    stream_seconds: float = 0.0  # cumulative time spent streaming in voice
     earned: set[str] = field(default_factory=set)
 
 
@@ -81,6 +83,14 @@ def _messages(n: int) -> Callable[[AchievementState], bool]:
 
 def _streak(n: int) -> Callable[[AchievementState], bool]:
     return lambda s: s.current_streak >= n
+
+
+def _voice_seconds(n: float) -> Callable[[AchievementState], bool]:
+    return lambda s: s.voice_seconds >= n
+
+
+def _stream_seconds(n: float) -> Callable[[AchievementState], bool]:
+    return lambda s: s.stream_seconds >= n
 
 
 # -- registry (display order: time-of-day, levels, volume, streaks, specials) --
@@ -157,6 +167,88 @@ ACHIEVEMENTS: list[Achievement] = [
     Achievement(
         "talk_of_the_town", "Talk of the Town", "Sent 10,000 messages.",
         "📰", base_xp=30, check=_messages(10_000),
+    ),
+    # Voice-call time (voice sessions include streaming time).
+    Achievement(
+        "mic_check", "Mic Check", "Spent 2 hours in voice.",
+        "🎤", base_xp=10, check=_voice_seconds(2 * 3600),
+    ),
+    Achievement(
+        "phoning_it_in", "Phoning It In", "Spent 10 hours in voice.",
+        "📞", base_xp=12, check=_voice_seconds(10 * 3600),
+    ),
+    Achievement(
+        "regular_caller", "Regular Caller", "Spent 30 hours in voice.",
+        "☎️", base_xp=15, check=_voice_seconds(30 * 3600),
+    ),
+    Achievement(
+        "always_here", "Always Here", "Spent 100 hours in voice.",
+        "🏠", base_xp=18, check=_voice_seconds(100 * 3600),
+    ),
+    Achievement(
+        "guest_host", "Guest Host", "Spent 200 hours in voice.",
+        "🎙️", base_xp=22, check=_voice_seconds(200 * 3600),
+    ),
+    Achievement(
+        "podcaster", "Podcaster", "Spent 500 hours in voice.",
+        "📻", base_xp=26, check=_voice_seconds(500 * 3600),
+    ),
+    Achievement(
+        "wiretapped", "Wiretapped", "Spent 750 hours in voice.",
+        "📡", base_xp=30, check=_voice_seconds(750 * 3600),
+    ),
+    Achievement(
+        "lifeline", "Lifeline", "Spent 1,500 hours in voice.",
+        "💓", base_xp=35, check=_voice_seconds(1_500 * 3600),
+    ),
+    Achievement(
+        "speed_dial", "Speed Dial", "Spent 3,000 hours in voice.",
+        "📟", base_xp=40, check=_voice_seconds(3_000 * 3600),
+    ),
+    Achievement(
+        "voice_of_lag", "Voice of LAG", "Spent 5,000 hours in voice.",
+        "🔊", base_xp=45, check=_voice_seconds(5_000 * 3600),
+    ),
+    # Streaming time (a subset of voice time; tracked via self_stream).
+    Achievement(
+        "newcomer", "Newcomer", "Streamed in voice for 1 hour.",
+        "🎬", base_xp=12, check=_stream_seconds(3_600),
+    ),
+    Achievement(
+        "fledgling", "Fledgling", "Streamed in voice for 5 hours.",
+        "📺", base_xp=15, check=_stream_seconds(5 * 3600),
+    ),
+    Achievement(
+        "breakout", "Breakout", "Streamed in voice for 20 hours.",
+        "🚀", base_xp=18, check=_stream_seconds(20 * 3600),
+    ),
+    Achievement(
+        "standout", "Standout", "Streamed in voice for 75 hours.",
+        "✨", base_xp=22, check=_stream_seconds(75 * 3600),
+    ),
+    Achievement(
+        "trendsetter", "Trendsetter", "Streamed in voice for 150 hours.",
+        "📈", base_xp=26, check=_stream_seconds(150 * 3600),
+    ),
+    Achievement(
+        "headliner", "Headliner", "Streamed in voice for 300 hours.",
+        "🎪", base_xp=30, check=_stream_seconds(300 * 3600),
+    ),
+    Achievement(
+        "star", "Star", "Streamed in voice for 500 hours.",
+        "🏆", base_xp=35, check=_stream_seconds(500 * 3600),
+    ),
+    Achievement(
+        "sensation", "Sensation", "Streamed in voice for 1,000 hours.",
+        "⚡", base_xp=40, check=_stream_seconds(1_000 * 3600),
+    ),
+    Achievement(
+        "visionary", "Visionary", "Streamed in voice for 2,000 hours.",
+        "🔮", base_xp=45, check=_stream_seconds(2_000 * 3600),
+    ),
+    Achievement(
+        "phenomenon", "Phenomenon", "Streamed in voice for 5,000 hours.",
+        "🌌", base_xp=50, check=_stream_seconds(5_000 * 3600),
     ),
     Achievement(
         "streak_7", "7-Day Streak", "Chatted 7 days in a row.",

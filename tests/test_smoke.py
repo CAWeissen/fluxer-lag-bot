@@ -28,8 +28,10 @@ from app import db  # noqa: E402
 _COGS = [
     "app.cogs.average",
     "app.cogs.birthday",
+    "app.cogs.help",
     "app.cogs.lag",
     "app.cogs.levels",
+    "app.cogs.voice",
     "app.cogs.welcome",
 ]
 
@@ -37,6 +39,7 @@ _COMMANDS = [
     "lag",        # lag.py
     "average",    # average.py
     "birthday",   # birthday.py
+    "help",       # help.py
     "rank",       # levels.py
     "achievements",  # levels.py (Phase 6)
     "leaderboard",   # levels.py
@@ -63,7 +66,7 @@ def test_cogs_load_and_commands_registered():
 
 if __name__ == "__main__":
     test_cogs_load_and_commands_registered()
-    print("PASS smoke: 5 cogs loaded, all commands registered")
+    print("PASS smoke: 7 cogs loaded, all commands registered")
     try:
         os.unlink(os.environ["DATABASE_PATH"])
     except OSError:

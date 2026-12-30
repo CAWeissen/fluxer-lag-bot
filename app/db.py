@@ -74,6 +74,20 @@ CREATE TABLE IF NOT EXISTS achievements (
     earned_at      TEXT NOT NULL,
     PRIMARY KEY (user_id, guild_id, achievement_id)
 );
+
+-- Voice/stream sessions (durations derived from started/ended at query time;
+-- a 'stream' session is a subset of a 'voice' session for the same user)
+CREATE TABLE IF NOT EXISTS voice_sessions (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id     TEXT NOT NULL,
+    user_id      TEXT NOT NULL,
+    channel_id   TEXT NOT NULL,
+    kind         TEXT NOT NULL,        -- 'voice' | 'stream'
+    started_at   TEXT NOT NULL,        -- ISO 8601 UTC
+    ended_at     TEXT                  -- NULL while in progress
+);
+CREATE INDEX IF NOT EXISTS idx_voice_sessions_lookup
+    ON voice_sessions (guild_id, user_id, kind);
 """
 
 
@@ -544,5 +558,126 @@ def mark_anniversary_announced(guild_id: int | str, user_id: int | str, year: in
             (year, str(guild_id), str(user_id)),
         )
         conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Voice / streaming sessions
+# ---------------------------------------------------------------------------
+
+
+def get_open_voice_session(
+    guild_id: int | str, user_id: int | str, kind: str
+) -> sqlite3.Row | None:
+    """The user's in-progress session of `kind` ('voice'/'stream'), or None."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            SELECT * FROM voice_sessions
+            WHERE guild_id = ? AND user_id = ? AND kind = ? AND ended_at IS NULL
+            """,
+            (str(guild_id), str(user_id), kind),
+        )
+        return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def get_open_voice_sessions(guild_id: int | str) -> list[sqlite3.Row]:
+    """All in-progress sessions in a guild (voice + stream), oldest first."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            SELECT * FROM voice_sessions
+            WHERE guild_id = ? AND ended_at IS NULL
+            ORDER BY started_at ASC
+            """,
+            (str(guild_id),),
+        )
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def open_voice_session(
+    guild_id: int | str,
+    user_id: int | str,
+    channel_id: int | str,
+    kind: str,
+    started_at: str,
+) -> int:
+    """Start a session and return its row id."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO voice_sessions (guild_id, user_id, channel_id, kind, started_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (str(guild_id), str(user_id), str(channel_id), kind, started_at),
+        )
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def close_voice_session(session_id: int, ended_at: str) -> None:
+    """End an in-progress session (no-op if it was already closed)."""
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE voice_sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL",
+            (ended_at, session_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def close_orphaned_voice_sessions(ended_at: str) -> int:
+    """Close every in-progress session; returns how many were closed.
+
+    Restart recovery (PLAN §5.5): sessions left open by a previous run would
+    otherwise never be closed naturally — the user's next leave event would
+    count the whole downtime as voice time. Best-effort: they end at startup.
+    """
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "UPDATE voice_sessions SET ended_at = ? WHERE ended_at IS NULL",
+            (ended_at,),
+        )
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def get_voice_sessions(
+    guild_id: int | str,
+    user_id: int | str | None = None,
+    since: str | None = None,
+) -> list[sqlite3.Row]:
+    """Sessions for a guild, oldest first — optionally one user and/or those
+    started at/after `since` (ISO 8601; lexicographic compare is safe because
+    every timestamp is written in the same UTC format). Includes in-progress
+    sessions; callers decide how to measure them (utils.session_seconds)."""
+    sql = "SELECT * FROM voice_sessions WHERE guild_id = ?"
+    params: list[str] = [str(guild_id)]
+    if user_id is not None:
+        sql += " AND user_id = ?"
+        params.append(str(user_id))
+    if since is not None:
+        sql += " AND started_at >= ?"
+        params.append(since)
+    sql += " ORDER BY started_at ASC"
+    conn = get_connection()
+    try:
+        cur = conn.execute(sql, params)
+        return cur.fetchall()
     finally:
         conn.close()

@@ -9,10 +9,10 @@ See [PLAN.md](PLAN.md) for the full roadmap and design decisions.
 
 ## Current status
 
-Phases 0–6 are implemented: the `!lag` ping game, the `!average` command,
-birthdays, leveling, welcome DMs, join anniversaries, and streaks +
-achievements. Remaining: the rules gate (Phase 2) and voice
-time/streaming stats (Phase 7). All are specced in PLAN.md.
+Phases 0–7 are implemented, except the deliberately deferred rules gate
+(Phase 2): the `!lag` ping game, `!average`, birthdays, leveling, welcome
+DMs, join anniversaries, streaks + achievements, `!help`, and voice/stream
+time tracking. Everything is specced in PLAN.md.
 
 ## Birthdays
 
@@ -49,10 +49,32 @@ Chatting earns XP; levels are bragging rights only (no role perks):
 - **Streaks:** chatting on consecutive days (guild timezone) builds a daily
   streak. Missing exactly one day is forgiven (the streak survives but doesn't
   grow); missing two or more resets it. Your best streak is kept forever.
-- **Achievements:** 23 milestones (Night Owl, Early Bird, level/message/streak
-  tiers, OG, Return of the King). Each unlock sends a DM and awards XP —
-  Night Owl / Early Bird give a flat +100, the rest give a level-scaled bonus.
+- **Achievements:** 43 milestones (Night Owl, Early Bird, level/message/
+  streak/voice/streaming tiers, OG, Return of the King). Each unlock sends a
+  DM and awards XP — Night Owl / Early Bird give a flat +100, the rest give a
+  level-scaled bonus.
 - Each server has its own leaderboard; XP is stored per user per guild.
+
+## Help
+
+| Command | What |
+|---|---|
+| `!help` | Lists every available command, grouped by feature |
+
+## Voice activity
+
+No setup needed — the bot watches voice channels passively (it never joins
+voice, so no audio dependencies):
+
+- **Voice time:** a session is recorded per user from connect to disconnect;
+  moving channels rolls the session over. Streaming time is tracked as a
+  nested sub-session while you're live (a subset of voice time).
+- Voice and streaming time each unlock a 10-tier achievement ladder
+  (Mic Check → Voice of LAG; Newcomer → Phenomenon), checked when your voice
+  session ends (disconnect, move, or stream toggle) and on each message.
+  See `!achievements`.
+- Sessions survive restarts: anything left open by a previous run is closed
+  at startup, so downtime never counts as voice time.
 
 ## Welcome & anniversaries
 
@@ -184,7 +206,9 @@ app/
     lag.py         # !lag ping game
     average.py     # !average cheeky verdict
     birthday.py    # !birthday set/view/clear/channel
+    help.py        # !help command list
     levels.py      # XP tracking, streaks, achievements, !rank/!achievements/!leaderboard
+    voice.py       # voice/stream session tracking (feeds achievements)
     welcome.py     # welcome DMs on join, join-date tracking + backfill
 tests/             # dependency-free test suites (run directly or via pytest)
 ```

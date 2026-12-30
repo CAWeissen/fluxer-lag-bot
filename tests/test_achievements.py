@@ -85,6 +85,31 @@ def test_message_and_streak_unlocks_together():
     }
 
 
+def test_voice_ladder_unlocks_in_order():
+    # 30h of voice earns the first three tiers (2h/10h/30h), not 100h+.
+    state = _state(voice_seconds=30 * 3600, level=0)
+    unlocked, _ = ach.resolve_unlocks(state, 0)
+    ids = {u.achievement.id for u in unlocked}
+    assert ids == {"mic_check", "phoning_it_in", "regular_caller"}
+
+
+def test_voice_ladder_threshold_is_inclusive():
+    state = _state(voice_seconds=2 * 3600 - 1, level=0)
+    unlocked, _ = ach.resolve_unlocks(state, 0)
+    assert unlocked == []
+    state = _state(voice_seconds=2 * 3600, level=0)
+    unlocked, _ = ach.resolve_unlocks(state, 0)
+    assert [u.achievement.id for u in unlocked] == ["mic_check"]
+
+
+def test_stream_ladder_unlocks_in_order():
+    # Streaming is checked independently of the voice total.
+    state = _state(stream_seconds=75 * 3600, level=0)
+    unlocked, _ = ach.resolve_unlocks(state, 0)
+    ids = {u.achievement.id for u in unlocked}
+    assert ids == {"newcomer", "fledgling", "breakout", "standout"}
+
+
 def test_time_of_day_flat_award():
     state = _state(night_owl_messages=10, level=2)
     unlocked, xp = ach.resolve_unlocks(state, 0)
