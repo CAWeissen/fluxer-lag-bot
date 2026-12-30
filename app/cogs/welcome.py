@@ -20,7 +20,7 @@ from .. import config, db
 
 log = logging.getLogger(__name__)
 
-_WELCOME_COLOR = 0x57F287
+_WELCOME_COLOR = 0x06B6D4
 
 # Backfill pagination guard: pages of 100 members, at most 20 pages (2,000).
 _BACKFILL_PAGE_SIZE = 100
