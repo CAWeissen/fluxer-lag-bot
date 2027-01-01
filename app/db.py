@@ -638,21 +638,26 @@ def close_voice_session(session_id: int, ended_at: str) -> None:
         conn.close()
 
 
-def close_orphaned_voice_sessions(ended_at: str) -> int:
-    """Close every in-progress session; returns how many were closed.
+def close_orphaned_voice_sessions(ended_at: str) -> list[sqlite3.Row]:
+    """Close every in-progress session; returns the rows that were closed.
 
     Restart recovery (PLAN §5.5): sessions left open by a previous run would
     otherwise never be closed naturally — the user's next leave event would
     count the whole downtime as voice time. Best-effort: they end at startup.
+    The rows are returned so the voice cog can award voice XP for the time
+    that was genuinely spent before the restart.
     """
     conn = get_connection()
     try:
-        cur = conn.execute(
+        rows = conn.execute(
+            "SELECT * FROM voice_sessions WHERE ended_at IS NULL"
+        ).fetchall()
+        conn.execute(
             "UPDATE voice_sessions SET ended_at = ? WHERE ended_at IS NULL",
             (ended_at,),
         )
         conn.commit()
-        return cur.rowcount
+        return rows
     finally:
         conn.close()
 

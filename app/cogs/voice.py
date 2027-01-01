@@ -1,21 +1,30 @@
-"""Voice activity — passive session tracking (no commands).
+"""Voice activity — passive session tracking + voice XP (no commands).
 
 The bot never joins voice (no audio playback, so no `[voice]` extra); it only
 observes VOICE_STATE_UPDATE events and records sessions in `voice_sessions`:
 a 'voice' session per connected user, plus a nested 'stream' sub-session
 while `self_stream` is on. Streaming time is a subset of voice time.
 
-The data feeds the voice/stream achievement ladders (app.achievements): they
-are evaluated when a session ends (disconnect/move/stream toggle, via the
-levels cog) and again in the message pipeline. Bots (including ourselves) are
-never tracked — no sessions, no achievements, no leaderboard rows.
+The data feeds the voice/stream achievement ladders (app.achievements) and
+voice XP: when a 'voice' session ends (disconnect or move) the user is
+awarded `config.VOICE_XP_PER_MINUTE` XP per full minute of session time via
+the levels cog, so voice-only members keep pace with chatters. Stream
+sub-sessions never award XP on their own (that time is already in the
+parent voice session). Bots (including ourselves) are never tracked — no
+sessions, no XP, no achievements, no leaderboard rows.
+
+AFK exclusion: when `config.AFK_CHANNEL_ID` is set, time in that channel
+earns nothing — sessions are not opened there at all, so AFK time counts
+neither toward XP nor toward the voice/stream achievement ladders. Moving
+out of a normal channel into AFK still banks the XP for the normal part.
 
 Caveat (PLAN §5.5): stream sub-sessions depend on the gateway emitting
 `self_stream` changes in VOICE_STATE_UPDATE. If it doesn't, streaming simply
 never tracks — voice time is unaffected. Verify live.
 
 Restart resilience: sessions left open by a previous run are closed at
-startup (cog_load), so downtime is never counted as voice time.
+startup (cog_load) — with voice XP awarded for the time genuinely spent —
+so downtime is never counted as voice time.
 """
 from __future__ import annotations
 
@@ -25,7 +34,7 @@ from datetime import datetime, timezone
 import fluxer
 from fluxer import Cog
 
-from .. import db
+from .. import config, db, utils
 
 log = logging.getLogger(__name__)
 
@@ -43,11 +52,25 @@ class VoiceCog(Cog):
         self._bot_cache: dict[str, bool] = {}
 
     async def cog_load(self) -> None:
-        closed = db.close_orphaned_voice_sessions(
-            datetime.now(timezone.utc).isoformat()
-        )
-        if closed:
-            log.info("Closed %d orphaned voice session(s) from a previous run.", closed)
+        now_dt = datetime.now(timezone.utc)
+        closed = db.close_orphaned_voice_sessions(now_dt.isoformat())
+        if not closed:
+            return
+        log.info("Closed %d orphaned voice session(s) from a previous run.", len(closed))
+
+        # The closed time was genuinely spent in voice — bank its XP (and
+        # re-check the achievement ladders) per user. LevelsCog always loads
+        # before VoiceCog (app/main.py sorts by filename: levels < voice).
+        levels = self.bot.get_cog("LevelsCog")
+        if levels is None:
+            return
+        by_user: dict[tuple[str, str], int] = {}
+        for row in closed:
+            key = (str(row["guild_id"]), str(row["user_id"]))
+            xp = self._xp_for_session(row, now_dt) if row["kind"] == _VOICE else 0
+            by_user[key] = by_user.get(key, 0) + xp
+        for (guild_id, user_id), voice_xp in by_user.items():
+            await levels.evaluate_voice_achievements(user_id, guild_id, voice_xp=voice_xp)
 
     # -- session tracking ----------------------------------------------------
 
@@ -64,11 +87,13 @@ class VoiceCog(Cog):
 
         guild_id = str(voice_state.guild_id)
         user_id = str(voice_state.user_id)
-        now = datetime.now(timezone.utc).isoformat()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
 
         open_voice = db.get_open_voice_session(guild_id, user_id, _VOICE)
         open_stream = db.get_open_voice_session(guild_id, user_id, _STREAM)
         closed = False  # did any session end on this event?
+        voice_xp = 0    # XP for the voice session that just ended (0 if none)
 
         if voice_state.channel_id is None:
             # Left voice: close the stream sub-session first, then the voice one.
@@ -76,6 +101,17 @@ class VoiceCog(Cog):
                 db.close_voice_session(open_stream["id"], now)
                 closed = True
             if open_voice:
+                voice_xp = self._xp_for_session(open_voice, now_dt)
+                db.close_voice_session(open_voice["id"], now)
+                closed = True
+        elif self._is_afk(voice_state.channel_id):
+            # AFK channel: bank whatever the previous session earned, then
+            # track nothing — AFK time earns no XP and no achievement time.
+            if open_stream:
+                db.close_voice_session(open_stream["id"], now)
+                closed = True
+            if open_voice:
+                voice_xp = self._xp_for_session(open_voice, now_dt)
                 db.close_voice_session(open_voice["id"], now)
                 closed = True
         else:
@@ -87,6 +123,7 @@ class VoiceCog(Cog):
                     open_stream = None
                     closed = True
                 if open_voice:
+                    voice_xp = self._xp_for_session(open_voice, now_dt)
                     db.close_voice_session(open_voice["id"], now)
                     closed = True
                 db.open_voice_session(guild_id, user_id, channel_id, _VOICE, now)
@@ -99,12 +136,14 @@ class VoiceCog(Cog):
                 closed = True
 
         if closed:
-            # Voice time just accrued — let the levels cog check the
-            # voice/stream achievement ladders right away (disconnect, move,
-            # or stream toggle).
+            # Voice time just accrued — let the levels cog award the XP for
+            # it and check the voice/stream achievement ladders right away
+            # (disconnect, move, or stream toggle).
             levels = self.bot.get_cog("LevelsCog")
             if levels is not None:
-                await levels.evaluate_voice_achievements(user_id, guild_id)
+                await levels.evaluate_voice_achievements(
+                    user_id, guild_id, voice_xp=voice_xp
+                )
 
     async def _is_bot(self, voice_state: fluxer.VoiceState) -> bool:
         """True if the voice-state user is a bot.
@@ -133,6 +172,31 @@ class VoiceCog(Cog):
         is_bot = bool(getattr(user, "bot", False))
         self._bot_cache[user_id] = is_bot
         return is_bot
+
+    @staticmethod
+    def _is_afk(channel_id: int | str) -> bool:
+        """True if `channel_id` is the configured AFK channel.
+
+        AFK time earns neither XP nor achievement progress — sessions are
+        simply not opened there. An unset AFK_CHANNEL_ID disables the check.
+        """
+        return (
+            config.AFK_CHANNEL_ID is not None
+            and str(channel_id) == config.AFK_CHANNEL_ID
+        )
+
+    @staticmethod
+    def _xp_for_session(session_row, now: datetime) -> int:
+        """Voice XP for a session that just ended.
+
+        One unit per *full* minute (`config.VOICE_XP_PER_MINUTE`), floored —
+        a 59-second blip earns nothing. Returns 0 when voice XP is disabled.
+        """
+        rate = config.VOICE_XP_PER_MINUTE
+        if rate <= 0:
+            return 0
+        seconds = utils.session_seconds(session_row["started_at"], None, now)
+        return int(seconds // 60) * rate
 
 
 async def setup(bot: fluxer.Bot) -> None:

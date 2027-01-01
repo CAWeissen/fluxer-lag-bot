@@ -27,12 +27,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import fluxer  # noqa: E402
 
 import app.cogs.voice as voice_mod  # noqa: E402
-from app import db, utils  # noqa: E402
+from app import config, db, utils  # noqa: E402
 
 GUILD = "1"
 UID = "42"
 CH_A = "100"
 CH_B = "200"
+AFK_CH = "999"  # only meaningful when config.AFK_CHANNEL_ID is set to it
 
 
 # -- helpers ------------------------------------------------------------------
@@ -108,7 +109,12 @@ UID_MUTE = "103"
 UID_STREAM = "104"
 UID_STREAM_MOVE = "105"
 UID_ORPHAN = "106"
+UID_VOICE_XP = "107"
+UID_VOICE_XP_SHORT = "108"
 UID_DISCONNECT = "109"
+UID_AFK = "110"
+UID_ORPHAN_XP = "111"
+UID_VOICE_XP_MOVE = "112"
 
 
 async def _join_and_duplicate_event():
@@ -212,17 +218,27 @@ async def _orphan_cleanup():
     assert len(db.get_open_voice_sessions(GUILD)) == before
 
 
-async def _unlock_on_disconnect():
-    """Voice/stream tiers unlock when the session ends, not just on messages."""
-    bot = fluxer.Bot(command_prefix="!", intents=fluxer.Intents.default())
+async def _load_levels_and_voice(bot) -> voice_mod.VoiceCog:
+    """Load both cogs with fetch_user stubbed out (DMs skipped, XP still
+    recorded) and return the voice cog."""
     await bot.load_extension("app.cogs.levels")
     await bot.load_extension("app.cogs.voice")
 
     async def _no_fetch(user_id):
-        raise RuntimeError("not connected")  # DMs skipped, unlocks still recorded
+        raise RuntimeError("not connected")
 
     bot.fetch_user = _no_fetch
-    voice = bot.get_cog("VoiceCog")
+    return bot.get_cog("VoiceCog")
+
+
+def _make_bot() -> fluxer.Bot:
+    return fluxer.Bot(command_prefix="!", intents=fluxer.Intents.default())
+
+
+async def _unlock_on_disconnect():
+    """Voice/stream tiers unlock when the session ends, not just on messages."""
+    config.VOICE_XP_PER_MINUTE = 0  # isolate the achievement math here
+    voice = await _load_levels_and_voice(_make_bot())
 
     # Join and go live; backdate both sessions past the thresholds.
     await voice.on_voice_state_update(_vs(UID_DISCONNECT, CH_A))
@@ -246,6 +262,105 @@ async def _unlock_on_disconnect():
 
 def test_cog_unlock_on_disconnect():
     _run(_unlock_on_disconnect)
+
+
+# -- voice XP + AFK exclusion ---------------------------------------------------
+
+
+async def _voice_xp_on_disconnect():
+    """Voice time converts to XP when the session ends (full minutes only)."""
+    config.VOICE_XP_PER_MINUTE = 1
+    voice = await _load_levels_and_voice(_make_bot())
+
+    await voice.on_voice_state_update(_vs(UID_VOICE_XP, CH_A))
+    _backdate("voice", 65 * 60, UID_VOICE_XP)
+
+    # Still connected: nothing awarded yet.
+    row = db.get_xp(UID_VOICE_XP, GUILD)
+    assert row is None or row["xp"] == 0
+
+    await voice.on_voice_state_update(_vs(UID_VOICE_XP, None))
+    row = db.get_xp(UID_VOICE_XP, GUILD)
+    assert row is not None and row["xp"] == 65, row["xp"] if row else None
+
+    # A sub-minute session earns nothing (floored per minute).
+    await voice.on_voice_state_update(_vs(UID_VOICE_XP_SHORT, CH_A))
+    _backdate("voice", 59, UID_VOICE_XP_SHORT)
+    await voice.on_voice_state_update(_vs(UID_VOICE_XP_SHORT, None))
+    row = db.get_xp(UID_VOICE_XP_SHORT, GUILD)
+    assert row is None or row["xp"] == 0
+
+
+async def _voice_xp_on_move():
+    """Moving channels banks the XP for the finished leg only."""
+    config.VOICE_XP_PER_MINUTE = 1
+    voice = await _load_levels_and_voice(_make_bot())
+
+    await voice.on_voice_state_update(_vs(UID_VOICE_XP_MOVE, CH_A))
+    _backdate("voice", 30 * 60, UID_VOICE_XP_MOVE)
+    await voice.on_voice_state_update(_vs(UID_VOICE_XP_MOVE, CH_B))  # move: banks 30
+
+    row = db.get_xp(UID_VOICE_XP_MOVE, GUILD)
+    assert row is not None and row["xp"] == 30
+    # The new leg is still under a minute at disconnect: no extra XP.
+    await voice.on_voice_state_update(_vs(UID_VOICE_XP_MOVE, None))
+    row = db.get_xp(UID_VOICE_XP_MOVE, GUILD)
+    assert row is not None and row["xp"] == 30
+
+
+async def _afk_channel_earns_nothing():
+    """AFK-channel time earns no XP and opens no session."""
+    config.VOICE_XP_PER_MINUTE = 1
+    config.AFK_CHANNEL_ID = AFK_CH
+    voice = await _load_levels_and_voice(_make_bot())
+
+    # Joining AFK directly: no session is recorded at all.
+    await voice.on_voice_state_update(_vs(UID_AFK, AFK_CH))
+    assert db.get_open_voice_session(GUILD, UID_AFK, "voice") is None
+    await voice.on_voice_state_update(_vs(UID_AFK, None))  # leave AFK
+    assert db.get_xp(UID_AFK, GUILD) is None
+
+    # Normal -> AFK: the normal leg banks, the AFK stay is ignored.
+    await voice.on_voice_state_update(_vs(UID_AFK, CH_A))
+    _backdate("voice", 45 * 60, UID_AFK)
+    await voice.on_voice_state_update(_vs(UID_AFK, AFK_CH))
+    row = db.get_xp(UID_AFK, GUILD)
+    assert row is not None and row["xp"] == 45
+    assert db.get_open_voice_session(GUILD, UID_AFK, "voice") is None
+
+    # Park in AFK "for hours", then leave: still 45 XP.
+    await voice.on_voice_state_update(_vs(UID_AFK, None))
+    row = db.get_xp(UID_AFK, GUILD)
+    assert row is not None and row["xp"] == 45
+
+
+async def _orphan_xp_on_restart():
+    """Sessions left open by a previous run still bank their XP at startup."""
+    config.VOICE_XP_PER_MINUTE = 1
+    voice = await _load_levels_and_voice(_make_bot())
+
+    await voice.on_voice_state_update(_vs(UID_ORPHAN_XP, CH_A))
+    _backdate("voice", 25 * 60, UID_ORPHAN_XP)
+
+    await voice.cog_load()  # startup path: closes orphans, awards their XP
+    row = db.get_xp(UID_ORPHAN_XP, GUILD)
+    assert row is not None and row["xp"] == 25
+
+
+def test_cog_voice_xp_on_disconnect():
+    _run(_voice_xp_on_disconnect)
+
+
+def test_cog_voice_xp_on_move():
+    _run(_voice_xp_on_move)
+
+
+def test_cog_afk_channel_earns_nothing():
+    _run(_afk_channel_earns_nothing)
+
+
+def test_cog_orphan_xp_on_restart():
+    _run(_orphan_xp_on_restart)
 
 
 async def _bot_is_not_tracked():
@@ -297,6 +412,9 @@ def _run(coro_fn) -> None:
     """Run one async scenario against a freshly initialized throwaway DB."""
     db.init_db()
     _reset_voice_sessions()
+    # Scenarios may override these; reset so they can't leak between runs.
+    config.VOICE_XP_PER_MINUTE = 1
+    config.AFK_CHANNEL_ID = None
     asyncio.run(coro_fn())
 
 

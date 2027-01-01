@@ -1,13 +1,16 @@
-"""Leveling — XP for chatting, streaks, achievements, `!rank`/`!leaderboard`.
+"""Leveling — XP for chatting and voice time, streaks, achievements,
+`!rank`/`!leaderboard`.
 
 Every non-bot, non-command message in a server counts toward the sender's
 message total; XP is additionally awarded at most once per
-`config.XP_COOLDOWN_SECONDS`. Level curve: `level = floor(sqrt(xp / 50))`
-(see utils.xp_for_level). The same handler also updates the daily activity
-streak (utils.update_streak) and checks the achievement registry
-(app.achievements), awarding XP and DMing each unlock. Level-ups and
-achievement unlocks are announced via DM (logged, not retried, if DMs are
-closed) — rewards are bragging rights only, no perks.
+`config.XP_COOLDOWN_SECONDS`. Voice time earns XP too (`config.
+VOICE_XP_PER_MINUTE` per full minute), awarded by `evaluate_voice_achievements`
+when a voice session ends, so voice-only members keep pace with chatters.
+Level curve: `level = floor(sqrt(xp / 50))` (see utils.xp_for_level). The
+message handler also updates the daily activity streak (utils.update_streak)
+and checks the achievement registry (app.achievements), awarding XP and DMing
+each unlock. Level-ups and achievement unlocks are announced via DM (logged,
+not retried, if DMs are closed) — rewards are bragging rights only, no perks.
 
 The `xp` table is keyed by (user_id, guild_id), so each server tracks its
 own leaderboard. The DB layer is synchronous, so the read-compute-write in
@@ -175,10 +178,14 @@ class LevelsCog(Cog):
         return (today - joined).days // 365
 
     async def evaluate_voice_achievements(
-        self, user_id: int | str, guild_id: int | str
+        self, user_id: int | str, guild_id: int | str, *, voice_xp: int = 0
     ) -> None:
-        """Check achievements after a voice session ends (called by the voice
-        cog when a session closes — disconnect, move, or stream toggle).
+        """Award voice XP and check achievements after a voice session ends.
+
+        Called by the voice cog when a session closes (disconnect, move, or
+        stream toggle) and at startup for sessions orphaned by a restart.
+        `voice_xp` is the XP for the voice session that just ended — 0 for
+        stream-only closes, since streaming time is a subset of voice time.
 
         Everything except the voice totals is unchanged since the user's last
         message, so the state snapshot is built straight from the DB and run
@@ -191,6 +198,7 @@ class LevelsCog(Cog):
         row = db.get_xp(user_id, guild_id)
         old_xp = row["xp"] if row else 0
         old_level = row["level"] if row else 0
+        xp_base = old_xp + voice_xp  # voice XP joins the same pool as message XP
         messages = row["messages"] if row else 0
         night_owl = row["night_owl_messages"] if row else 0
         early_bird = row["early_bird_messages"] if row else 0
@@ -207,7 +215,7 @@ class LevelsCog(Cog):
         )
 
         state = achievements.AchievementState(
-            level=utils.level_for_xp(old_xp),
+            level=utils.level_for_xp(xp_base),
             messages=messages,
             current_streak=streak_row["current_streak"] if streak_row else 0,
             night_owl_messages=night_owl,
@@ -218,12 +226,13 @@ class LevelsCog(Cog):
             stream_seconds=voice_totals.get("stream", 0.0),
             earned=db.get_earned_achievements(user_id, guild_id),
         )
-        unlocks, final_xp = achievements.resolve_unlocks(state, old_xp)
-        if not unlocks:
-            return
+        unlocks, final_xp = achievements.resolve_unlocks(state, xp_base)
+        if not unlocks and voice_xp <= 0:
+            return  # Nothing changed for this user.
 
-        # Persist the award XP; message/streak/time-of-day counters are
-        # unchanged (voice time doesn't touch them).
+        # Persist the new total (voice XP + achievement awards). Message
+        # count, streak, time-of-day counters, and the message-XP cooldown
+        # are unchanged — voice time doesn't touch them.
         db.record_xp_message(
             user_id,
             guild_id,
@@ -235,20 +244,25 @@ class LevelsCog(Cog):
             early_bird_messages=early_bird,
         )
 
-        # DMs need a User object; the voice event only carries ids. If the
-        # fetch fails, achievements are still recorded — just not announced.
+        earned_at = now.isoformat()
+        for unlock in unlocks:
+            db.record_achievement(user_id, guild_id, unlock.achievement.id, earned_at)
+
+        # Announcements are best-effort: DMs need a User object and the voice
+        # event only carries ids. A failed fetch loses the DMs, never the XP.
+        if not unlocks and state.level <= old_level:
+            return
         try:
             user = await self.bot.fetch_user(str(user_id))
         except Exception:
             user = None
-            log.warning("Could not fetch user %s for voice achievement DMs.", user_id)
+            log.warning("Could not fetch user %s for voice reward DMs.", user_id)
+        if user is None:
+            return
 
-        earned_at = now.isoformat()
         for unlock in unlocks:
-            db.record_achievement(user_id, guild_id, unlock.achievement.id, earned_at)
-            if user is not None:
-                await self._announce_achievement(user, unlock)
-        if user is not None and state.level > old_level:
+            await self._announce_achievement(user, unlock)
+        if state.level > old_level:
             await self._announce_level_up(user, state.level, final_xp)
 
     @staticmethod

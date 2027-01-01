@@ -92,6 +92,16 @@ BIRTHDAY_ANNOUNCE_HOUR: int = min(23, max(0, _parse_int(os.getenv("BIRTHDAY_ANNO
 # Messages during the cooldown still count toward the message total.
 XP_COOLDOWN_SECONDS: int = max(0, _parse_int(os.getenv("XP_COOLDOWN_SECONDS", "60"), 60))
 
+# XP awarded per full minute of voice time, granted when a voice session ends
+# (disconnect or move). Stream sub-sessions don't award XP on their own —
+# streaming time is a subset of voice time. 0 disables voice XP entirely.
+VOICE_XP_PER_MINUTE: int = max(0, _parse_int(os.getenv("VOICE_XP_PER_MINUTE", "1"), 1))
+
+# Voice channel that counts as AFK: time spent there earns neither XP nor
+# voice/stream achievement progress (sessions are not recorded at all).
+# Leave empty to disable AFK exclusion.
+AFK_CHANNEL_ID: str | None = os.getenv("AFK_CHANNEL_ID", "").strip() or None
+
 # Welcome DM sent when a member joins, with {member} and {server} placeholders.
 # A template that fails to render falls back to the default at runtime.
 DEFAULT_WELCOME_TEMPLATE = "Welcome to **{server}**, {member}! 🎉 Glad to have you here."

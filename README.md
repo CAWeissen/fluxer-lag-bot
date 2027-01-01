@@ -12,8 +12,9 @@ See [PLAN.md](PLAN.md) for the full roadmap and design decisions.
 Phases 0–7 are implemented, except the deliberately deferred rules gate
 (Phase 2): the `!lag` ping game, `!average`, birthdays, leveling, welcome
 DMs, join anniversaries, streaks + achievements, `!help`, voice/stream
-time tracking, dice commands (`!d4`–`!d100`), and Magic: The Gathering
-lookups (`!mtg`). Everything is specced in PLAN.md.
+time tracking (plus voice XP and AFK-channel exclusion), dice commands
+(`!d4`–`!d100`), and Magic: The Gathering lookups (`!mtg`). Everything is
+specced in PLAN.md.
 
 ## Birthdays
 
@@ -33,7 +34,7 @@ once per year. Feb 29 birthdays are celebrated on Feb 28 in non-leap years.
 
 ## Leveling
 
-Chatting earns XP; levels are bragging rights only (no role perks):
+Chatting and voice time earn XP; levels are bragging rights only (no role perks):
 
 | Command | What |
 |---|---|
@@ -44,6 +45,10 @@ Chatting earns XP; levels are bragging rights only (no role perks):
 - Every non-bot, non-command message in a server counts toward your message
   total; XP (15–25 per message) is awarded at most once per
   `XP_COOLDOWN_SECONDS` (default 60).
+- **Voice XP:** `VOICE_XP_PER_MINUTE` (default 1) XP per full minute of voice
+  time, banked when a voice session ends (disconnect or move) — so members who
+  mainly hang out in voice keep pace with chatters. Time in the AFK channel
+  (`AFK_CHANNEL_ID`) never counts; see [Voice activity](#voice-activity).
 - Level curve: `level = floor(sqrt(xp / 50))` — level 1 at 50 XP, level 2
   at 200, level 3 at 450, and so on.
 - Leveling up sends a **DM** (skipped silently if your DMs are closed).
@@ -96,12 +101,21 @@ voice, so no audio dependencies):
 - **Voice time:** a session is recorded per user from connect to disconnect;
   moving channels rolls the session over. Streaming time is tracked as a
   nested sub-session while you're live (a subset of voice time).
+- **Voice XP:** each full minute of voice time earns
+  `VOICE_XP_PER_MINUTE` XP (default 1), banked when the session ends. A
+  sub-minute session earns nothing; stream sub-sessions never award XP on
+  their own (that time is already in the parent voice session).
+- **AFK exclusion:** set `AFK_CHANNEL_ID` to your AFK voice channel and time
+  spent there earns nothing — no XP and no achievement progress. Sessions
+  aren't even recorded there; moving out of a normal channel into AFK still
+  banks the XP for the normal part.
 - Voice and streaming time each unlock a 10-tier achievement ladder
   (Mic Check → Voice of LAG; Newcomer → Phenomenon), checked when your voice
   session ends (disconnect, move, or stream toggle) and on each message.
   See `!achievements`.
 - Sessions survive restarts: anything left open by a previous run is closed
-  at startup, so downtime never counts as voice time.
+  at startup — with its voice XP banked — so downtime never counts as voice
+  time.
 
 ## Welcome & anniversaries
 
@@ -238,7 +252,7 @@ app/
     help.py        # !help command list
     levels.py      # XP tracking, streaks, achievements, !rank/!achievements/!leaderboard
     mtg.py         # !mtg card/art/price/rulings (Scryfall)
-    voice.py       # voice/stream session tracking (feeds achievements)
+    voice.py       # voice/stream session tracking, voice XP, AFK exclusion
     welcome.py     # welcome DMs on join, join-date tracking + backfill
 tests/             # dependency-free test suites (run directly or via pytest)
 ```
