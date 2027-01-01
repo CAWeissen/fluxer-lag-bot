@@ -397,9 +397,9 @@ class LevelsCog(Cog):
             medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"`{i}.`")
             you = " ◀ you" if str(row["user_id"]) == str(ctx.author.id) else ""
             lines.append(
-                f"{medal} **{name}** — Level {row['level']}, {row['xp']} XP{you}"
+                f"{medal} **{name}** — Level {row['level']} ({row['xp']} XP){you}"
             )
-        await ctx.reply("🏆 **LAG Leaderboard**\n" + "\n".join(lines))
+        await ctx.reply("### 🏆 LAG Leaderboard\n" + "\n".join(lines))
 
     async def _display_name(self, user_id: int | str) -> str:
         """Best-effort display name for a user id."""

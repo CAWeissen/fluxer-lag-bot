@@ -30,6 +30,7 @@ from app import db  # noqa: E402
 _COGS = [
     "app.cogs.average",
     "app.cogs.birthday",
+    "app.cogs.dice",
     "app.cogs.help",
     "app.cogs.lag",
     "app.cogs.levels",

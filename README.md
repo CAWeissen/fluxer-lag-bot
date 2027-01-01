@@ -11,8 +11,9 @@ See [PLAN.md](PLAN.md) for the full roadmap and design decisions.
 
 Phases 0–7 are implemented, except the deliberately deferred rules gate
 (Phase 2): the `!lag` ping game, `!average`, birthdays, leveling, welcome
-DMs, join anniversaries, streaks + achievements, `!help`, and voice/stream
-time tracking. Everything is specced in PLAN.md.
+DMs, join anniversaries, streaks + achievements, `!help`, voice/stream
+time tracking, and dice commands (`!d4`–`!d100`). Everything is specced in
+PLAN.md.
 
 ## Birthdays
 
@@ -54,6 +55,16 @@ Chatting earns XP; levels are bragging rights only (no role perks):
   DM and awards XP — Night Owl / Early Bird give a flat +100, the rest give a
   level-scaled bonus.
 - Each server has its own leaderboard; XP is stored per user per guild.
+
+## Dice
+
+Roleplaying dice — one command per die shape, each a uniform roll from 1 to
+the number of sides:
+
+| Command | What |
+|---|---|
+| `!d4` `!d6` `!d8` `!d10` `!d12` `!d20` `!d100` | Roll that die (e.g. `!d20` → 🎲 **d20:** 17) |
+| `!statroll` | Roll 1–20 for all six D&D stats: STR, DEX, CON, INT, WIS, CHA |
 
 ## Help
 
@@ -209,6 +220,7 @@ app/
     help.py        # !help command list
     levels.py      # XP tracking, streaks, achievements, !rank/!achievements/!leaderboard
     voice.py       # voice/stream session tracking (feeds achievements)
+    dice.py        # roleplaying dice: !d4–!d100, !statroll (D&D stats)
     welcome.py     # welcome DMs on join, join-date tracking + backfill
 tests/             # dependency-free test suites (run directly or via pytest)
 ```

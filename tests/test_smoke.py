@@ -28,6 +28,7 @@ from app import db  # noqa: E402
 _COGS = [
     "app.cogs.average",
     "app.cogs.birthday",
+    "app.cogs.dice",
     "app.cogs.help",
     "app.cogs.lag",
     "app.cogs.levels",
@@ -43,6 +44,8 @@ _COMMANDS = [
     "rank",       # levels.py
     "achievements",  # levels.py (Phase 6)
     "leaderboard",   # levels.py
+    "d4", "d6", "d8", "d10", "d12", "d20", "d100",  # dice.py
+    "statroll",  # dice.py
 ]
 
 
@@ -52,7 +55,7 @@ async def _check() -> None:
     for extension in _COGS:
         await bot.load_extension(extension)
 
-    # All five cogs loaded.
+    # All cogs loaded.
     assert len(bot._cogs) == len(_COGS), f"cogs loaded: {list(bot._cogs)}"
 
     # Every expected command is registered.
@@ -66,7 +69,7 @@ def test_cogs_load_and_commands_registered():
 
 if __name__ == "__main__":
     test_cogs_load_and_commands_registered()
-    print("PASS smoke: 7 cogs loaded, all commands registered")
+    print("PASS smoke: 8 cogs loaded, all commands registered")
     try:
         os.unlink(os.environ["DATABASE_PATH"])
     except OSError:
