@@ -12,8 +12,8 @@ See [PLAN.md](PLAN.md) for the full roadmap and design decisions.
 Phases 0–7 are implemented, except the deliberately deferred rules gate
 (Phase 2): the `!lag` ping game, `!average`, birthdays, leveling, welcome
 DMs, join anniversaries, streaks + achievements, `!help`, voice/stream
-time tracking, and dice commands (`!d4`–`!d100`). Everything is specced in
-PLAN.md.
+time tracking, dice commands (`!d4`–`!d100`), and Magic: The Gathering
+lookups (`!mtg`). Everything is specced in PLAN.md.
 
 ## Birthdays
 
@@ -65,6 +65,22 @@ the number of sides:
 |---|---|
 | `!d4` `!d6` `!d8` `!d10` `!d12` `!d20` `!d100` | Roll that die (e.g. `!d20` → 🎲 **d20:** 17) |
 | `!statroll` | Roll 1–20 for all six D&D stats: STR, DEX, CON, INT, WIS, CHA |
+
+## Magic: The Gathering
+
+Card lookups powered by [Scryfall](https://scryfall.com/docs/api) (free, no
+API key). One command, four subcommands:
+
+| Command | What |
+|---|---|
+| `!mtg card <name>` | Card embed: image, oracle text, type, set, artist, prices, format legality |
+| `!mtg art <name> [border\|card]` | Artwork crop (default), framed art (`border`), or full card (`card`) |
+| `!mtg price <name>` | Current market prices (USD, foil, EUR, TIX) |
+| `!mtg rulings <name>` | Official rulings for a card, newest first |
+
+Card names are matched exactly first, then fuzzily (`!mtg card lighbning
+bolt` still finds Lightning Bolt). Lookups are cached in memory for 10
+minutes to stay within Scryfall's rate limits.
 
 ## Help
 
@@ -212,15 +228,17 @@ app/
   db.py            # SQLite schema + connection
   utils.py         # shared helpers (ping roll, arg parsing, XP curve, dates, streaks)
   achievements.py  # achievement registry + award logic (pure, testable)
+  mtg.py           # Scryfall API client (cache + error handling)
   scheduler.py     # recurring tasks (birthday + anniversary announcements)
   cogs/            # one module per feature (auto-loaded)
     lag.py         # !lag ping game
     average.py     # !average cheeky verdict
     birthday.py    # !birthday set/view/clear/channel
+    dice.py        # roleplaying dice: !d4–!d100, !statroll (D&D stats)
     help.py        # !help command list
     levels.py      # XP tracking, streaks, achievements, !rank/!achievements/!leaderboard
+    mtg.py         # !mtg card/art/price/rulings (Scryfall)
     voice.py       # voice/stream session tracking (feeds achievements)
-    dice.py        # roleplaying dice: !d4–!d100, !statroll (D&D stats)
     welcome.py     # welcome DMs on join, join-date tracking + backfill
 tests/             # dependency-free test suites (run directly or via pytest)
 ```

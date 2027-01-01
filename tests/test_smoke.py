@@ -32,6 +32,7 @@ _COGS = [
     "app.cogs.help",
     "app.cogs.lag",
     "app.cogs.levels",
+    "app.cogs.mtg",
     "app.cogs.voice",
     "app.cogs.welcome",
 ]
@@ -46,6 +47,7 @@ _COMMANDS = [
     "leaderboard",   # levels.py
     "d4", "d6", "d8", "d10", "d12", "d20", "d100",  # dice.py
     "statroll",  # dice.py
+    "mtg",       # mtg.py (Scryfall: card/art/price/rulings)
 ]
 
 
@@ -69,7 +71,7 @@ def test_cogs_load_and_commands_registered():
 
 if __name__ == "__main__":
     test_cogs_load_and_commands_registered()
-    print("PASS smoke: 8 cogs loaded, all commands registered")
+    print("PASS smoke: 9 cogs loaded, all commands registered")
     try:
         os.unlink(os.environ["DATABASE_PATH"])
     except OSError:

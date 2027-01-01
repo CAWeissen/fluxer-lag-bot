@@ -34,6 +34,7 @@ _COGS = [
     "app.cogs.help",
     "app.cogs.lag",
     "app.cogs.levels",
+    "app.cogs.mtg",
     "app.cogs.voice",
     "app.cogs.welcome",
 ]
