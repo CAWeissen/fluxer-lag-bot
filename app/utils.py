@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import calendar
+import logging
 import math
 import random
 import re
+from collections.abc import Iterable
 from datetime import date, datetime, timezone
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+log = logging.getLogger(__name__)
 
 # LAG ping tiers: (upper bound in ms, label, emoji), evaluated low -> high.
 PING_TIERS: list[tuple[float, str, str]] = [
@@ -285,10 +289,11 @@ def update_streak(
 
 @lru_cache(maxsize=None)
 def resolve_tz(name: str) -> ZoneInfo:
-    """Resolve a timezone name, falling back to UTC when it is invalid."""
+    """Resolve a timezone name, falling back to UTC (with a warning) if bad."""
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError):
+        log.warning("Unknown timezone %r — falling back to UTC.", name)
         return ZoneInfo("UTC")
 
 
@@ -340,3 +345,106 @@ def voice_seconds_by_kind(rows: list) -> dict[str, float]:
             row["started_at"], row["ended_at"], now
         )
     return totals
+
+
+# ---------------------------------------------------------------------------
+# Leaderboard scheduling / rendering
+# ---------------------------------------------------------------------------
+
+
+def monthly_leaderboard_due(
+    local: datetime, last_posted_month: str | None, post_hour: int
+) -> bool:
+    """True when the monthly leaderboard should post.
+
+    Posts on the 1st of the month (local date), at/after `post_hour` local
+    hours, and only if it hasn't already posted for that month —
+    `last_posted_month` is the stored 'YYYY-MM' marker (None if never posted).
+    Pure (no DB/clock) so the gate is directly testable.
+    """
+    if local.day != 1 or local.hour < post_hour:
+        return False
+    return last_posted_month != local.strftime("%Y-%m")
+
+
+def leaderboard_lines(
+    rows: list, names: list, self_id: int | str | None = None
+) -> list[str]:
+    """Render `xp` leaderboard rows as medal lines, e.g.
+    `🥇 **Ada** — Level 3 (1234 XP)`.
+
+    `names[i]` is the display name for `rows[i]`; None or an Exception (a
+    failed fetch) falls back to `user <id>`. When `self_id` matches a row, it
+    gets the ` ◀ you` marker (used by `!leaderboard`, not the monthly post).
+    """
+    lines = []
+    for i, (row, name) in enumerate(zip(rows, names), start=1):
+        if name is None or isinstance(name, Exception):
+            name = f"user {row['user_id']}"
+        medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"`{i}.`")
+        you = (
+            " ◀ you"
+            if self_id is not None and str(row["user_id"]) == str(self_id)
+            else ""
+        )
+        lines.append(f"{medal} **{name}** — Level {row['level']} ({row['xp']} XP){you}")
+    return lines
+
+# ---------------------------------------------------------------------------
+# Year-in-review helpers (pure — no DB/network, so they are easy to test)
+# ---------------------------------------------------------------------------
+
+
+def year_window_utc(year: int, tz: ZoneInfo) -> tuple[str, str]:
+    """UTC ISO bounds [start, end) of calendar year `year` as seen in `tz`.
+
+    Both bounds use the same UTC ISO format the DB stores, so lexicographic
+    comparison against stored timestamps is safe.
+    """
+    start = datetime(year, 1, 1, tzinfo=tz).astimezone(timezone.utc)
+    end = datetime(year + 1, 1, 1, tzinfo=tz).astimezone(timezone.utc)
+    return start.isoformat(), end.isoformat()
+
+
+def xp_deltas(baseline: list, end: list) -> dict[str, dict[str, int]]:
+    """Per-user {messages, xp, level} deltas between two monthly_stats snapshots.
+
+    `baseline`/`end` are rows (or dicts) with user_id/xp/messages/level keys.
+    Users missing from `baseline` (they joined after it was taken) get deltas
+    equal to their full `end` totals.
+    """
+    base = {str(r["user_id"]): r for r in baseline}
+    out: dict[str, dict[str, int]] = {}
+    for r in end:
+        uid = str(r["user_id"])
+        b = base.get(uid)
+        out[uid] = {
+            "messages": int(r["messages"]) - (int(b["messages"]) if b else 0),
+            "xp": int(r["xp"]) - (int(b["xp"]) if b else 0),
+            "level": int(r["level"]) - (int(b["level"]) if b else 0),
+        }
+    return out
+
+
+def longest_day_streak(dates: Iterable[date]) -> int:
+    """Longest run of consecutive calendar days in `dates` (plain consecutive —
+    no grace day, unlike the all-time streak in update_streak). Empty -> 0."""
+    days = sorted(set(dates))
+    if not days:
+        return 0
+    best = run = 1
+    for prev, cur in zip(days, days[1:]):
+        run = run + 1 if (cur - prev).days == 1 else 1
+        best = max(best, run)
+    return best
+
+
+def format_duration_hm(seconds: float) -> str:
+    """Compact duration: '6h 12m', '45m', '2h'. Under a minute -> '0m'."""
+    total = max(0, int(seconds))
+    hours, mins = divmod(total // 60, 60)
+    if hours and mins:
+        return f"{hours}h {mins}m"
+    if hours:
+        return f"{hours}h"
+    return f"{mins}m"

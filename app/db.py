@@ -15,12 +15,15 @@ from . import config
 SCHEMA = """
 -- Per-guild configuration
 CREATE TABLE IF NOT EXISTS guild_settings (
-    guild_id            TEXT PRIMARY KEY,
-    prefix              TEXT NOT NULL DEFAULT '!',
-    rules_channel_id    TEXT,
-    member_role_id      TEXT,
-    birthday_channel_id TEXT,
-    timezone            TEXT NOT NULL DEFAULT 'UTC'
+    guild_id                TEXT PRIMARY KEY,
+    prefix                  TEXT NOT NULL DEFAULT '!',
+    rules_channel_id        TEXT,
+    member_role_id          TEXT,
+    birthday_channel_id     TEXT,
+    leaderboard_channel_id  TEXT,   -- monthly leaderboard post channel
+    last_leaderboard_post   TEXT,   -- 'YYYY-MM' already posted (monthly gate)
+    announcements_channel_id TEXT,  -- scheduled event posts (anniversary, year in review)
+    timezone                TEXT NOT NULL DEFAULT 'UTC'
 );
 
 -- Membership / verification state
@@ -88,6 +91,80 @@ CREATE TABLE IF NOT EXISTS voice_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_voice_sessions_lookup
     ON voice_sessions (guild_id, user_id, kind);
+
+-- Monthly XP snapshots (taken on the 1st): lets the year in review compute
+-- per-year message/XP deltas, since the xp table only stores cumulative totals.
+CREATE TABLE IF NOT EXISTS monthly_stats (
+    user_id    TEXT NOT NULL,
+    guild_id   TEXT NOT NULL,
+    year_month TEXT NOT NULL,          -- 'YYYY-MM' the snapshot was taken in
+    xp         INTEGER NOT NULL DEFAULT 0,
+    level      INTEGER NOT NULL DEFAULT 0,
+    messages   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, guild_id, year_month)
+);
+
+-- Reactions given per user per guild per year (incremented on REACTION_ADD;
+-- never decremented — 'reactions given' is the stat, not current reaction
+-- counts). Serves both the server year-in-review (summed across members) and
+-- each member's individual wrapped review (per-user).
+CREATE TABLE IF NOT EXISTS reaction_givens (
+    guild_id     TEXT NOT NULL,
+    user_id      TEXT NOT NULL,
+    year         INTEGER NOT NULL,     -- guild-local year of the reaction
+    emoji_key    TEXT NOT NULL,        -- stable key: 'custom:<id>' or the unicode char
+    emoji_display TEXT NOT NULL,       -- last-seen render form
+    count        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, user_id, year, emoji_key)
+);
+
+-- Every eligible message (non-bot, guild, non-command) logged at send time.
+-- Powers the individual wrapped reviews: most-active channel, per-year streak
+-- days, and the top-message lookup (author + a truncated quote). Starts at
+-- deploy; nothing is backfilled.
+CREATE TABLE IF NOT EXISTS message_log (
+    message_id TEXT PRIMARY KEY,       -- snowflake, unique
+    guild_id   TEXT NOT NULL,
+    user_id    TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,          -- ISO 8601 UTC
+    content    TEXT NOT NULL           -- truncated; used as the top-message quote
+);
+CREATE INDEX IF NOT EXISTS idx_message_log_user
+    ON message_log (guild_id, user_id, created_at);
+
+-- Total reaction-adds per message (feeds 'top message of the year'). The
+-- author is resolved via message_log at review time; messages that were
+-- never logged (e.g. predating the log) simply never surface.
+CREATE TABLE IF NOT EXISTS message_reactions (
+    guild_id   TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    count      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, message_id)
+);
+
+-- Individual wrapped review: opt-ins (per member) and per-year delivery
+-- markers (so a user is only ever DM'd one review per covered year).
+CREATE TABLE IF NOT EXISTS wrapped_optins (
+    guild_id TEXT NOT NULL,
+    user_id  TEXT NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS wrapped_sent (
+    guild_id TEXT NOT NULL,
+    user_id  TEXT NOT NULL,
+    year     INTEGER NOT NULL,         -- the covered year the DM was for
+    PRIMARY KEY (guild_id, user_id, year)
+);
+
+-- Once-per-year dedupe for scheduled event posts (anniversary, year in review).
+CREATE TABLE IF NOT EXISTS event_announcements (
+    guild_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    year     INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, event_id, year)
+);
 """
 
 
@@ -134,6 +211,21 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "ALTER TABLE xp ADD COLUMN early_bird_messages INTEGER NOT NULL DEFAULT 0"
         )
 
+    # Monthly leaderboard (channel + last-posted month marker).
+    gs_cols = {row[1] for row in conn.execute("PRAGMA table_info(guild_settings)")}
+    if "leaderboard_channel_id" not in gs_cols:
+        conn.execute(
+            "ALTER TABLE guild_settings ADD COLUMN leaderboard_channel_id TEXT"
+        )
+    if "last_leaderboard_post" not in gs_cols:
+        conn.execute(
+            "ALTER TABLE guild_settings ADD COLUMN last_leaderboard_post TEXT"
+        )
+    if "announcements_channel_id" not in gs_cols:
+        conn.execute(
+            "ALTER TABLE guild_settings ADD COLUMN announcements_channel_id TEXT"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Guild settings
@@ -147,6 +239,9 @@ GUILD_SETTING_COLUMNS = frozenset(
         "rules_channel_id",
         "member_role_id",
         "birthday_channel_id",
+        "leaderboard_channel_id",
+        "last_leaderboard_post",
+        "announcements_channel_id",
         "timezone",
     }
 )
@@ -666,9 +761,10 @@ def get_voice_sessions(
     guild_id: int | str,
     user_id: int | str | None = None,
     since: str | None = None,
+    until: str | None = None,
 ) -> list[sqlite3.Row]:
     """Sessions for a guild, oldest first — optionally one user and/or those
-    started at/after `since` (ISO 8601; lexicographic compare is safe because
+    started in [since, until) (ISO 8601; lexicographic compare is safe because
     every timestamp is written in the same UTC format). Includes in-progress
     sessions; callers decide how to measure them (utils.session_seconds)."""
     sql = "SELECT * FROM voice_sessions WHERE guild_id = ?"
@@ -679,10 +775,425 @@ def get_voice_sessions(
     if since is not None:
         sql += " AND started_at >= ?"
         params.append(since)
+    if until is not None:
+        sql += " AND started_at < ?"
+        params.append(until)
     sql += " ORDER BY started_at ASC"
     conn = get_connection()
     try:
         cur = conn.execute(sql, params)
         return cur.fetchall()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Monthly snapshots, reaction stats, event announcements
+# ---------------------------------------------------------------------------
+
+
+def snapshot_monthly_stats(guild_id: int | str, year_month: str) -> int:
+    """Upsert the current xp totals of every user in the guild as a snapshot
+    for `year_month` ('YYYY-MM'). Idempotent — re-running within a month just
+    refreshes the values. Returns the number of rows written."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO monthly_stats (user_id, guild_id, year_month, xp, level, messages)
+            SELECT user_id, guild_id, ?, xp, level, messages FROM xp WHERE guild_id = ?
+            ON CONFLICT(user_id, guild_id, year_month) DO UPDATE SET
+                xp = excluded.xp, level = excluded.level, messages = excluded.messages
+            """,
+            (year_month, str(guild_id)),
+        )
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def get_monthly_stats(guild_id: int | str, year_month: str) -> list[sqlite3.Row]:
+    """Snapshot rows for one guild+month (empty if never snapshotted)."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "SELECT * FROM monthly_stats WHERE guild_id = ? AND year_month = ?",
+            (str(guild_id), year_month),
+        )
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def get_latest_snapshot_month(guild_id: int | str) -> str | None:
+    """Most recent snapshotted month for a guild ('YYYY-MM'), or None.
+
+    Zero-padded 'YYYY-MM' strings sort lexicographically, so MAX() gives the
+    latest month. A guild that has never been snapshotted (or whose xp table
+    was empty at every snapshot pass) returns None.
+    """
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "SELECT MAX(year_month) FROM monthly_stats WHERE guild_id = ?",
+            (str(guild_id),),
+        )
+        return cur.fetchone()[0]
+    finally:
+        conn.close()
+
+
+def record_reaction_given(
+    guild_id: int | str, user_id: int | str, year: int, emoji_key: str, emoji_display: str
+) -> None:
+    """Count one reaction given by a user in `year` (guild-local). Counting adds
+    only — removals don't decrement ('reactions given' is the stat, not the
+    current count on messages)."""
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO reaction_givens (guild_id, user_id, year, emoji_key, emoji_display, count)
+            VALUES (?, ?, ?, ?, ?, 1)
+            ON CONFLICT(guild_id, user_id, year, emoji_key) DO UPDATE SET
+                count = count + 1,
+                emoji_display = excluded.emoji_display
+            """,
+            (str(guild_id), str(user_id), int(year), emoji_key, emoji_display),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_guild_year_reactions(guild_id: int | str, year: int) -> list[sqlite3.Row]:
+    """Reaction totals for a guild+year summed across members, most-given
+    first (ties alphabetical). Feeds the server year-in-review post."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            SELECT emoji_key, MAX(emoji_display) AS emoji_display, SUM(count) AS count
+            FROM reaction_givens
+            WHERE guild_id = ? AND year = ?
+            GROUP BY emoji_key
+            ORDER BY count DESC, emoji_key ASC
+            """,
+            (str(guild_id), int(year)),
+        )
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def get_user_year_reactions(guild_id: int | str, user_id: int | str, year: int) -> list[sqlite3.Row]:
+    """One user's reactions in `year`, most-given first (ties alphabetical)."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            SELECT emoji_key, emoji_display, count FROM reaction_givens
+            WHERE guild_id = ? AND user_id = ? AND year = ?
+            ORDER BY count DESC, emoji_key ASC
+            """,
+            (str(guild_id), str(user_id), int(year)),
+        )
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
+# -- Message log (feeds the individual wrapped reviews) -----------------------
+
+
+def log_message(
+    message_id: int | str,
+    guild_id: int | str,
+    user_id: int | str,
+    channel_id: int | str,
+    created_at: str,
+    content: str,
+) -> None:
+    """Record one eligible message. INSERT OR IGNORE: snowflake ids are unique,
+    so a retried event can't duplicate the row. Content is truncated — it only
+    exists as a quote for the top-message line."""
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO message_log
+                (message_id, guild_id, user_id, channel_id, created_at, content)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(message_id),
+                str(guild_id),
+                str(user_id),
+                str(channel_id),
+                created_at,
+                (content or "")[:300],
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_user_message_times(
+    guild_id: int | str, user_id: int | str, since_iso: str, until_iso: str
+) -> list[str]:
+    """UTC timestamps of every logged message by the user in [since, until).
+    The caller converts to guild-tz dates for streak computation."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            SELECT created_at FROM message_log
+            WHERE guild_id = ? AND user_id = ? AND created_at >= ? AND created_at < ?
+            ORDER BY created_at ASC
+            """,
+            (str(guild_id), str(user_id), since_iso, until_iso),
+        )
+        return [row[0] for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def get_top_channel(
+    guild_id: int | str, user_id: int | str, since_iso: str, until_iso: str
+) -> tuple[str, int] | None:
+    """(channel_id, message count) for the user's most-active channel in the
+    window (ties broken by channel id), or None if they logged no messages."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            SELECT channel_id, COUNT(*) AS n FROM message_log
+            WHERE guild_id = ? AND user_id = ? AND created_at >= ? AND created_at < ?
+            GROUP BY channel_id
+            ORDER BY n DESC, channel_id ASC
+            LIMIT 1
+            """,
+            (str(guild_id), str(user_id), since_iso, until_iso),
+        )
+        row = cur.fetchone()
+        return (row[0], row[1]) if row else None
+    finally:
+        conn.close()
+
+
+def record_message_reaction(guild_id: int | str, message_id: int | str) -> None:
+    """Count one reaction-add on a message (feeds 'top message of the year')."""
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO message_reactions (guild_id, message_id, count)
+            VALUES (?, ?, 1)
+            ON CONFLICT(guild_id, message_id) DO UPDATE SET count = count + 1
+            """,
+            (str(guild_id), str(message_id)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_user_top_message(
+    guild_id: int | str, user_id: int | str, since_iso: str, until_iso: str
+) -> tuple[str, int] | None:
+    """(content quote, reaction count) for the user's most-reacted message in
+    the window, or None. Only messages present in message_log can surface."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            SELECT m.content, r.count FROM message_reactions r
+            JOIN message_log m ON m.message_id = r.message_id
+            WHERE r.guild_id = ? AND m.guild_id = ? AND m.user_id = ?
+              AND m.created_at >= ? AND m.created_at < ?
+            ORDER BY r.count DESC
+            LIMIT 1
+            """,
+            (str(guild_id), str(guild_id), str(user_id), since_iso, until_iso),
+        )
+        row = cur.fetchone()
+        return (row[0], row[1]) if row else None
+    finally:
+        conn.close()
+
+
+# -- Wrapped (individual year in review) ---------------------------------------
+
+
+def is_wrapped_opted_in(guild_id: int | str, user_id: int | str) -> bool:
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "SELECT 1 FROM wrapped_optins WHERE guild_id = ? AND user_id = ?",
+            (str(guild_id), str(user_id)),
+        )
+        return cur.fetchone() is not None
+    finally:
+        conn.close()
+
+
+def set_wrapped_optin(guild_id: int | str, user_id: int | str, on: bool) -> None:
+    """Add or remove the user's opt-in for the individual year-in-review DM."""
+    conn = get_connection()
+    try:
+        if on:
+            conn.execute(
+                "INSERT OR IGNORE INTO wrapped_optins (guild_id, user_id) VALUES (?, ?)",
+                (str(guild_id), str(user_id)),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM wrapped_optins WHERE guild_id = ? AND user_id = ?",
+                (str(guild_id), str(user_id)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_wrapped_optins(guild_id: int | str) -> list[str]:
+    """User ids opted in for this guild."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "SELECT user_id FROM wrapped_optins WHERE guild_id = ?", (str(guild_id),)
+        )
+        return [row[0] for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def wrapped_dm_sent(guild_id: int | str, user_id: int | str, year: int) -> bool:
+    """Whether the user already received (or was permanently skipped for) the
+    `year` wrapped review."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "SELECT 1 FROM wrapped_sent WHERE guild_id = ? AND user_id = ? AND year = ?",
+            (str(guild_id), str(user_id), int(year)),
+        )
+        return cur.fetchone() is not None
+    finally:
+        conn.close()
+
+
+def mark_wrapped_sent(guild_id: int | str, user_id: int | str, year: int) -> None:
+    """Record a wrapped review as delivered/skipped for the user (idempotent)."""
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO wrapped_sent (guild_id, user_id, year) VALUES (?, ?, ?)",
+            (str(guild_id), str(user_id), int(year)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_new_members_between(
+    guild_id: int | str, since_iso: str, until_iso: str
+) -> list[sqlite3.Row]:
+    """Members whose joined_at falls in [since, until) — for the year in
+    review. Members with no recorded join date are excluded."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            SELECT user_id, joined_at FROM members
+            WHERE guild_id = ? AND joined_at >= ? AND joined_at < ?
+            ORDER BY joined_at ASC
+            """,
+            (str(guild_id), since_iso, until_iso),
+        )
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def get_achievements_between(
+    guild_id: int | str,
+    since_iso: str,
+    until_iso: str,
+    user_id: int | str | None = None,
+) -> list[sqlite3.Row]:
+    """Achievement rows earned in [since, until), optionally one user — oldest
+    first. Used for the server year-in-review count and per-user wrapped
+    reviews (which also show names)."""
+    sql = (
+        "SELECT user_id, achievement_id FROM achievements "
+        "WHERE guild_id = ? AND earned_at >= ? AND earned_at < ?"
+    )
+    params: list[str] = [str(guild_id), since_iso, until_iso]
+    if user_id is not None:
+        sql += " AND user_id = ?"
+        params.append(str(user_id))
+    sql += " ORDER BY earned_at ASC"
+    conn = get_connection()
+    try:
+        cur = conn.execute(sql, params)
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def count_achievements_between(guild_id: int | str, since_iso: str, until_iso: str) -> int:
+    """Achievements earned in [since, until) across the guild."""
+    return len(get_achievements_between(guild_id, since_iso, until_iso))
+
+
+def total_messages(guild_id: int | str) -> int:
+    """Sum of all recorded message counts in the guild (cumulative)."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "SELECT COALESCE(SUM(messages), 0) FROM xp WHERE guild_id = ?",
+            (str(guild_id),),
+        )
+        return cur.fetchone()[0]
+    finally:
+        conn.close()
+
+
+def count_members(guild_id: int | str) -> int:
+    """Number of tracked members in the guild."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "SELECT COUNT(*) FROM members WHERE guild_id = ?", (str(guild_id),)
+        )
+        return cur.fetchone()[0]
+    finally:
+        conn.close()
+
+
+def event_announcement_done(guild_id: int | str, event_id: str, year: int) -> bool:
+    """Whether an event was already announced for a guild in `year` (once-per-year gate)."""
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "SELECT 1 FROM event_announcements WHERE guild_id = ? AND event_id = ? AND year = ?",
+            (str(guild_id), event_id, int(year)),
+        )
+        return cur.fetchone() is not None
+    finally:
+        conn.close()
+
+
+def mark_event_announced(guild_id: int | str, event_id: str, year: int) -> None:
+    """Record an event announcement for a guild (idempotent)."""
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO event_announcements (guild_id, event_id, year) VALUES (?, ?, ?)",
+            (str(guild_id), event_id, int(year)),
+        )
+        conn.commit()
     finally:
         conn.close()

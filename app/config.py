@@ -102,6 +102,14 @@ VOICE_XP_PER_MINUTE: int = max(0, _parse_int(os.getenv("VOICE_XP_PER_MINUTE", "1
 # Leave empty to disable AFK exclusion.
 AFK_CHANNEL_ID: str | None = os.getenv("AFK_CHANNEL_ID", "").strip() or None
 
+# When the LAG server was founded (YYYY-MM-DD, guild timezone). Used for the
+# annual server-anniversary post. Leave empty to disable the anniversary.
+SERVER_FOUNDED_AT: str = os.getenv("SERVER_FOUNDED_AT", "").strip()
+
+# Master switch for scheduled event posts (server anniversary + year in
+# review). Monthly snapshots/leaderboard and birthdays are unaffected.
+EVENT_MESSAGES: bool = _parse_bool(os.getenv("EVENT_MESSAGES", "1"), default=True)
+
 # Welcome DM sent when a member joins, with {member} and {server} placeholders.
 # A template that fails to render falls back to the default at runtime.
 DEFAULT_WELCOME_TEMPLATE = "Welcome to **{server}**, {member}! 🎉 Glad to have you here."

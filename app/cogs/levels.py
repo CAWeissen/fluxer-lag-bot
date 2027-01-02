@@ -25,6 +25,8 @@ from datetime import date, datetime, timezone
 
 import fluxer
 from fluxer import Cog, Embed
+from fluxer.checks import has_permission
+from fluxer.enums import Permissions
 
 from .. import achievements, config, db, utils
 
@@ -32,6 +34,8 @@ log = logging.getLogger(__name__)
 
 # <@123>, <@!123>, or a bare snowflake.
 _USER_MENTION_RE = re.compile(r"<@!?(\d{15,})>")
+# <#123> channel mention.
+_CHANNEL_MENTION_RE = re.compile(r"<#(\d{15,})>")
 
 _LEVELUP_COLOR = 0x5865F2
 _ACHIEVEMENT_COLOR = 0xF1C40F
@@ -73,6 +77,18 @@ class LevelsCog(Cog):
             return  # DMs don't earn XP
         if message.content.startswith(config.PREFIX):
             return  # commands don't earn XP
+
+        # Log the message for the individual wrapped reviews (most-active
+        # channel, per-year streak days, top message). The snowflake-derived
+        # timestamp is normalized to the same UTC ISO format the DB uses.
+        db.log_message(
+            message.id,
+            guild_id,
+            message.author.id,
+            message.channel_id,
+            message.created_at.astimezone(timezone.utc).isoformat(),
+            message.content,
+        )
 
         now = datetime.now(timezone.utc)
         local = now.astimezone(utils.resolve_tz(config.GUILD_TIMEZONE))
@@ -388,7 +404,18 @@ class LevelsCog(Cog):
 
     @Cog.command()
     async def leaderboard(self, ctx: fluxer.Message, *, args: str = "") -> None:
-        """Show the server's top chatters. Usage: !leaderboard"""
+        """Show the top 10, or set the monthly post channel.
+
+        Usage: !leaderboard | !leaderboard channel <#channel|id>
+        """
+        parts = args.split()
+        if parts and parts[0].lower() == "channel":
+            # Admin-only: wrap the impl in the library's permission check
+            # (same pattern as !birthday channel).
+            guard = has_permission(Permissions.MANAGE_GUILD)(self._set_channel)
+            await guard(ctx, *parts[1:])
+            return
+
         if ctx.guild_id is None:
             await ctx.reply("This command can only be used in a server.")
             return
@@ -403,17 +430,41 @@ class LevelsCog(Cog):
             *(self._display_name(row["user_id"]) for row in rows),
             return_exceptions=True,
         )
-
-        lines = []
-        for i, (row, name) in enumerate(zip(rows, names), start=1):
-            if isinstance(name, Exception):
-                name = f"user {row['user_id']}"
-            medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"`{i}.`")
-            you = " ◀ you" if str(row["user_id"]) == str(ctx.author.id) else ""
-            lines.append(
-                f"{medal} **{name}** — Level {row['level']} ({row['xp']} XP){you}"
-            )
+        lines = utils.leaderboard_lines(rows, names, self_id=ctx.author.id)
         await ctx.reply("### 🏆 LAG Leaderboard\n" + "\n".join(lines))
+
+    async def _set_channel(self, ctx: fluxer.Message, *rest: str) -> None:
+        """Configure the monthly leaderboard channel (MANAGE_GUILD-gated)."""
+        if ctx.guild_id is None:
+            await ctx.reply("This command can only be used in a server.")
+            return
+        if not rest:
+            await ctx.reply(
+                "Usage: `!leaderboard channel <#channel|id>` — e.g. `!leaderboard channel #leaderboard`"
+            )
+            return
+
+        token = rest[0]
+        mention = _CHANNEL_MENTION_RE.fullmatch(token)
+        channel_id = mention.group(1) if mention else (token if token.isdigit() else "")
+        if not channel_id:
+            await ctx.reply("❌ Mention a channel (`#leaderboard`) or paste its ID.")
+            return
+
+        try:
+            channel = await self.bot.fetch_channel(channel_id)
+        except Exception:
+            await ctx.reply("❌ Couldn't find that channel (or I can't see it).")
+            return
+        if channel.guild_id is not None and str(channel.guild_id) != str(ctx.guild_id):
+            await ctx.reply("❌ That channel belongs to a different server.")
+            return
+
+        db.set_guild_setting(ctx.guild_id, "leaderboard_channel_id", str(channel.id))
+        await ctx.reply(
+            f"📊 The monthly leaderboard will be posted in {channel.mention} "
+            "at noon on the 1st of each month."
+        )
 
     async def _display_name(self, user_id: int | str) -> str:
         """Best-effort display name for a user id."""

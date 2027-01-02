@@ -14,18 +14,23 @@ from fluxer import Cog
 from fluxer.checks import has_permission
 from fluxer.enums import Permissions
 
-from .. import db, utils
+from .. import db, permissions, utils
 
 # <@123>, <@!123>, or a bare snowflake.
 _USER_MENTION_RE = re.compile(r"<@!?(\d{15,})>")
 _CHANNEL_MENTION_RE = re.compile(r"<#(\d{15,})>")
 
-_USAGE = (
+_USAGE_PUBLIC = (
     "**Birthday commands**\n"
     "`!birthday set <MM-DD> [YYYY]` — save your birthday (year optional)\n"
     "`!birthday view [@user]` — show your birthday or someone else's\n"
-    "`!birthday clear` — delete your birthday\n"
-    "`!birthday channel <#channel|id>` — set the announcement channel (admin)"
+    "`!birthday clear` — delete your birthday"
+)
+# The channel subcommand is MANAGE_GUILD-gated; only show it to people who
+# can actually use it (same gate as the command itself).
+_USAGE_ADMIN = (
+    _USAGE_PUBLIC
+    + "\n`!birthday channel <#channel|id>` — set the announcement channel (admin)"
 )
 
 
@@ -54,7 +59,8 @@ class BirthdayCog(Cog):
             guard = has_permission(Permissions.MANAGE_GUILD)(self._set_channel)
             await guard(ctx, *parts[1:])
         else:
-            await ctx.reply(_USAGE)
+            is_admin = await permissions.is_guild_admin(ctx)
+            await ctx.reply(_USAGE_ADMIN if is_admin else _USAGE_PUBLIC)
 
     # -- subcommands ---------------------------------------------------------
 

@@ -47,11 +47,18 @@ class _FakeUser:
 
 
 class _FakeMessage:
+    _next_id = 1000  # unique snowflake-ish ids for the message log
+
     def __init__(self, author: _FakeUser, content: str, guild_id: str) -> None:
         self.author = author
         self.content = content
         self.guild_id = guild_id
         self.channel = None
+        # Fields the message-log hook (app/cogs/levels.py) reads.
+        self.id = _FakeMessage._next_id
+        _FakeMessage._next_id += 1
+        self.channel_id = "chan1"
+        self.created_at = _FakeDatetime._current
 
 
 class _FakeDatetime:

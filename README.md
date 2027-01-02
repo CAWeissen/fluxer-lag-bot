@@ -9,12 +9,19 @@ See [PLAN.md](PLAN.md) for the full roadmap and design decisions.
 
 ## Current status
 
-Phases 0–7 are implemented, except the deliberately deferred rules gate
+Phases 0–13 are implemented, except the deliberately deferred rules gate
 (Phase 2): the `!lag` ping game, `!average`, birthdays, leveling, welcome
 DMs, join anniversaries, streaks + achievements, `!help`, voice/stream
-time tracking (plus voice XP and AFK-channel exclusion), dice commands
-(`!d4`–`!d100`), and Magic: The Gathering lookups (`!mtg`). Everything is
-specced in PLAN.md.
+time tracking (plus voice XP and AFK-channel exclusion), the monthly
+leaderboard post, scheduled event posts (server anniversary + year in
+review) plus opt-in individual year-in-review DMs (`!wrapped`), dice
+commands (`!d4`–`!d100`), and Magic: The Gathering lookups (`!mtg`).
+Everything is specced in PLAN.md.
+
+Admin-only subcommands (`!birthday channel`, `!leaderboard channel`,
+`!events channel`) are
+gated behind `MANAGE_GUILD` and are hidden from everyone else — including
+in `!help` and the usage text.
 
 ## Birthdays
 
@@ -41,10 +48,15 @@ Chatting and voice time earn XP; levels are bragging rights only (no role perks)
 | `!rank [@user]` | Your level, rank, XP progress bar, message count, and streak |
 | `!achievements [@user]` | Achievements you've unlocked (and their XP rewards) |
 | `!leaderboard` | Top 10 chatters in the server |
+| `!leaderboard channel <#channel\|id>` | Set the monthly post channel (admin, `MANAGE_GUILD`) |
 
 - Every non-bot, non-command message in a server counts toward your message
   total; XP (15–25 per message) is awarded at most once per
   `XP_COOLDOWN_SECONDS` (default 60).
+- **Monthly leaderboard:** posted automatically to the configured channel at
+  **noon on the 1st of each month** (`GUILD_TIMEZONE`), once per month. Admins
+  set the channel with `!leaderboard channel`; a failed post is retried
+  automatically.
 - **Voice XP:** `VOICE_XP_PER_MINUTE` (default 1) XP per full minute of voice
   time, banked when a voice session ends (disconnect or move) — so members who
   mainly hang out in voice keep pace with chatters. Time in the AFK channel
@@ -130,6 +142,51 @@ No commands — these happen automatically:
   full year), the bot DMs a celebration — same scheduling window as
   birthdays (`BIRTHDAY_ANNOUNCE_HOUR` in `GUILD_TIMEZONE`), once per year.
   Feb 29 joiners are celebrated on Feb 28 in non-leap years.
+
+## Scheduled events
+
+Two automatic posts to a dedicated announcements channel (admins pick it with
+`!events channel <#channel|id>`), both going out at **noon** in
+`GUILD_TIMEZONE` on the first scheduler pass of the day, once per year:
+
+| Command | Who | What |
+|---|---|---|
+| `!events channel <#channel\|id>` | `MANAGE_GUILD` | Set the announcements channel |
+
+- **Server anniversary:** on the founding date (set `SERVER_FOUNDED_AT` as
+  `YYYY-MM-DD`), posts "LAG is **N** years old" with the member count, total
+  messages, and total voice hours since founding. Leave `SERVER_FOUNDED_AT`
+  empty to disable.
+- **Year in review:** on Jan 1, recaps the year that just ended — voice hours
+  and longest call, messages/XP earned, new members, achievements unlocked,
+  reactions given and the top emojis, plus the voice and chat top 3. Chat
+  figures come from monthly XP snapshots (taken on the 1st), so the first
+  full review needs a year of snapshots; without a baseline the post is
+  skipped rather than guessed.
+
+Event posts need the announcements channel to be configured; nothing is sent
+or marked until it is, so setting the channel on the day still gets the post.
+`EVENT_MESSAGES=0` disables event posts entirely (birthdays, the monthly
+leaderboard, and snapshots keep running). Reactions are counted from deploy
+onward — nothing can be backfilled.
+
+### Individual year in review (`!wrapped`)
+
+On the same Jan 1 pass, members who ran `!wrapped` (a single toggle — run it
+once to opt in, again to opt out) get a **personal review DM** of the year
+that just ended: messages/XP/level gain, most-active channel, voice +
+streaming hours, longest call, longest streak, achievements unlocked,
+reactions given + top emojis, and their most-reacted message.
+
+- **Opt-in only** — nobody is DM'd unless they ask, and there's no
+  on-demand view, so nobody can run it "too early" and get a partial year.
+- Delivery is per-user and resumable: a failed pass retries only the members
+  it didn't reach; DM-closed members are skipped without year-long retries;
+  ex-members are never DM'd. Sends are paced politely on top of the
+  library's built-in rate-limit handling.
+- Streaks here are plain consecutive days (the all-time `!rank` streak has a
+  1-day grace), so the two can differ. Message/reaction data starts at
+  deploy — the first full DMs go out Jan 1, 2028.
 
 ## Bot permissions (OAuth2 invite)
 
